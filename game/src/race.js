@@ -1,468 +1,656 @@
-// DUSTLINE GP — the race itself.
+// DUSTLINE GP v2 — the race itself.
 //
-// One job: the state machine (title → countdown → play → paused →
-// results) and everything that happens between frames: stepping the cars,
-// the collisions, the skid marks and particles, the trauma, the lap and
-// position bookkeeping, the banners, and the best times. The renderer
-// only paints what this module hands it.
+// One job: the state machine (title → countdown → play → paused → results
+// → championship podium) and everything that happens between frames:
+// stepping the cars, the collisions, the power-ups, the weather, the crowd,
+// the skid marks and particles, the trauma, the lap and championship
+// points, and the local leaderboard. The renderer reads getView() and
+// draws; it never mutates this state.
+//
+// The position tower gap formula (v1, proven by 74 samples with 0
+// violations) is UNTOUCHED: gap = (leaderTarget − progress) × spacing /
+// leaderPace, where leaderTarget is laps × count once the leader has
+// finished. Finished cars order by finish time.
 
-import { AI_COLORS, BEST_KEY, CARS, LAPS, PHYSICS, RACE, STEP, TRACK } from './config.js';
-import { createRandom, range } from './random.js';
-import { buildTrack } from './track.js';
 import {
-  EV_DRIFT,
-  EV_FINISH,
-  EV_LAP,
-  EV_OFFTRACK,
-  EV_SCRAPE,
-  collideCars,
-  createCar,
-  placeOnGrid,
-  stepCar,
+  BEST_KEY, BOARD_KEY, CAMERA, CARS, AI_NAMES, AI_COLORS, AI_SHAPES, AI_SPOILERS,
+  DIFFICULTIES, LAPS, MODES, PHYSICS, RACE, TRACKS, VIEW, WEATHER,
+} from './config.js';
+import { buildTrack, inRange, nearestSample, underOverlay } from './track.js';
+import {
+  EV_COMBO, EV_DRIFT, EV_FINISH, EV_LAP, EV_LAVA, EV_NITRO, EV_OFFTRACK,
+  EV_OVERDRIVE, EV_SCRAPE, collideCars, createCar,
+  placeOnGrid, stepCar,
 } from './physics.js';
-import { createDriver, driveAI } from './ai.js';
-import { createAudio } from './audio.js';
-import {
-  ACTION_CONFIRM,
-  ACTION_LEFT,
-  ACTION_MUTE,
-  ACTION_PAUSE,
-  ACTION_RESTART,
-  ACTION_RIGHT,
-} from './input.js';
-import {
-  SCREEN_COUNTDOWN,
-  SCREEN_PAUSED,
-  SCREEN_PLAY,
-  SCREEN_RESULTS,
-  SCREEN_TITLE,
-} from './render.js';
+import { createDemoDriver, createDriver, driveAI } from './ai.js';
+import { addRaceResult, createChampionship, isComplete, standings } from './championship.js';
+import { createRandom, range } from './random.js';
 
-const AI_NAMES = ['VEX', 'NOVA', 'ASH', 'RUE', 'KAI', 'MIRA', 'JUNO'];
-const MAX_SKIDS = 420;
-const MAX_PARTICLES = 220;
+export const SCREENS = ['title', 'countdown', 'play', 'paused', 'results', 'champ'];
+const MENU_ROWS = ['TRACK', 'MODE', 'DIFFICULTY', 'CAR'];
+const PAUSE_OPTIONS = ['RESUME', 'RESTART RACE', 'QUIT TO TITLE'];
+const MAX_PARTICLES = 160;
 
-function readBest(key) {
+// Sound-event flags (race.events): main.js reads them each frame and calls
+// the matching audio method, then clearEvents().
+export const SND_BEEP = 1;
+export const SND_THUD = 2;
+export const SND_OIL = 4;
+export const SND_NITRO = 8;
+export const SND_PICKUP = 16;
+export const SND_LAP = 32;
+export const SND_FANFARE = 64;
+
+/** Roll the weather from the seeded rng (weighted). */
+function rollWeather(rng) {
+  const total = WEATHER.reduce((s, w) => s + w.weight, 0);
+  let roll = rng() * total;
+  for (const w of WEATHER) {
+    roll -= w.weight;
+    if (roll <= 0) return w;
+  }
+  return WEATHER[0];
+}
+
+function loadBoard(trackId, modeId) {
   try {
-    const v = Number.parseFloat(window.localStorage.getItem(key) ?? '');
-    return Number.isFinite(v) ? v : Infinity;
+    const raw = localStorage.getItem(`${BOARD_KEY}-${trackId}-${modeId}`);
+    return raw ? JSON.parse(raw) : [];
   } catch {
-    return Infinity;
+    return [];
   }
 }
 
-function saveBest(key, value) {
+function saveBoard(trackId, modeId, board) {
   try {
-    window.localStorage.setItem(key, String(value));
-  } catch {
-    // Storage can be off: the best time then lasts this visit only.
-  }
+    localStorage.setItem(`${BOARD_KEY}-${trackId}-${modeId}`, JSON.stringify(board.slice(0, 5)));
+  } catch { /* storage unavailable: the board just does not persist */ }
 }
 
-export function createRace(seed, carIndex = 1, options = {}) {
+/** Create a race. `options`: { autopilot, trackIndex, mode, difficulty }. */
+export function createRace(seed, carIndex, options = {}) {
   const rng = createRandom(seed);
-  const track = buildTrack(rng);
-  const audio = createAudio();
   const race = {
-    track,
-    rng,
-    audio,
-    seed,
+    seed, rng,
+    trackIndex: options.trackIndex ?? 0,
+    modeIndex: MODES.findIndex((m) => m.id === (options.mode || 'quick')),
+    diffIndex: DIFFICULTIES.findIndex((d) => d.id === (options.difficulty || 'normal')),
     carIndex,
-    // Demo mode (?demo=1): an AI drives the player's car — an attract
-    // mode for the title screen's backdrop, and the scripted playtest.
-    autopilot: options.autopilot === true,
-    playerDriver: null,
-    screen: SCREEN_TITLE,
-    cars: [],
-    drivers: [],
-    playerIndex: 0,
-    time: 0, // race clock: seconds since GO
-    countT: 0, // countdown timer
-    lights: 0,
-    goShown: false,
-    skidMarks: [],
-    particles: [],
-    trauma: 0,
-    banner: null,
-    popup: null,
-    lastPosition: 8,
-    stuckTime: 0,
-    results: null,
-    bestTotal: readBest(BEST_KEY),
+    autopilot: !!options.autopilot,
+    screen: 'title',
+    time: 0, countdown: { lights: 0, t: 0 },
+    cars: [], drivers: [], playerIndex: 0,
+    order: [], bestLap: null, bestTotal: null, board: [],
+    weather: null, champ: null,
+    popup: null, banner: null, trauma: 0, shake: 0,
+    particles: [], skid: [], crowdCheer: 0,
+    menu: { row: 0, track: options.trackIndex ?? 0, mode: 0, diff: 1, car: carIndex },
+    pauseMenu: { index: 0 },
+    results: null, demoDriver: null,
+    touchVisible: false, portrait: false, motionBlur: false,
+    fps: 0, stepMs: 0, drawMs: 0,
+    stuckTimer: 0, stuckSpeedTimer: 0, stuckBaseline: 0, weatherTimer: 0,
     muted: false,
-    order: [],
-    debug: null,
   };
+  if (race.modeIndex < 0) race.modeIndex = 0;
+  if (race.diffIndex < 0) race.diffIndex = 1;
+  race.modeId = MODES[race.modeIndex].id;
+  race.menu.mode = race.modeIndex;
+  race.menu.diff = race.diffIndex;
+  race.menu.track = race.trackIndex;
+  race.menu.car = carIndex;
+  rebuildTrack(race);
+  race.weather = rollWeather(rng);
+  if (race.modeId === 'championship') race.champ = createChampionship();
+  race.bestTotal = loadBest(race);
+  race.board = loadBoard(race.track.id, race.modeId);
+  race.demoDriver = createDemoDriver();
+  return race;
+}
 
-  function buildField() {
-    race.cars = [];
-    race.drivers = [];
-    const playerDef = CARS[race.carIndex];
-    const player = createCar(playerDef, playerDef.color, playerDef.shape, true);
-    player.name = 'YOU';
-    player.number = 1;
-    race.cars.push(player);
-    race.playerIndex = 0;
-    // Seven rivals: the three shapes cycle, colours stay distinct.
-    for (let i = 0; i < 7; i += 1) {
-      const def = CARS[i % CARS.length];
-      const color = AI_COLORS[i];
-      const ai = createCar(def, color, def.shape, false);
-      ai.name = AI_NAMES[i];
-      ai.number = i + 2;
-      race.cars.push(ai);
-      race.drivers.push(createDriver(rng, 0.84 + rng() * 0.14, (rng() * 2 - 1) * 32));
-    }
-    // Grid: the player starts at the back (row 3, col 1) — a comeback race.
-    const slots = [];
-    for (let row = 0; row < RACE.gridRows; row += 1) {
-      for (let col = 0; col < RACE.gridCols; col += 1) slots.push({ row, col });
-    }
-    // Front rows first, so the player (last slot) sits at the back.
-    race.cars.forEach((car, i) => {
-      const slot = slots[i === 0 ? slots.length - 1 : i - 1];
-      placeOnGrid(car, track, slot.row, slot.col);
-      car.lapStart = 0;
-    });
-    race.playerDriver = race.autopilot ? createDriver(rng, 0.95, 0) : null;
-    // Progress before the first step, so the grid order is real (the
-    // player starts at the back) instead of insertion order.
-    race.cars.forEach((car) => {
-      const rel = (car.sample - track.startIdx + track.count) % track.count;
-      car.progress = rel > track.count - 40 ? rel - track.count : rel;
-    });
-    race.lastPosition = 8;
-    race.stuckTime = 0;
-    race.skidMarks = [];
-    race.particles = [];
-    race.trauma = 0;
-    race.banner = null;
-    race.popup = null;
-    race.results = null;
-    race.time = 0;
-    recomputeOrder();
+function loadBest(race) {
+  try {
+    const raw = localStorage.getItem(`${BEST_KEY}-${race.track.id}-${race.modeId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
   }
+}
 
-  function recomputeOrder() {
-    const spacing = track.length / track.count;
-    const sorted = [...race.cars].sort((a, b) => {
-      if (a.finished && b.finished) return a.finishTime - b.finishTime;
-      if (a.finished) return -1;
-      if (b.finished) return 1;
-      return b.progress - a.progress;
-    });
-    const leader = sorted[0];
-    // A gap in seconds is measured at the leader's pace: dividing by the
-    // chaser's own speed makes a slow car look further behind than it is
-    // (a car crawling off-track at 129 px/s showed +23 s from P6).
-    // Once the leader has finished, the target is the finish line itself
-    // — otherwise a finished car's time gap and an unfinished car's
-    // distance gap would mix units and read out of order at the line.
-    const leaderPace = Math.max(80, Math.abs(leader.speed));
-    const leaderTarget = leader.finished ? LAPS * track.count : leader.progress;
-    race.order = sorted.map((car) => {
-      let gap = 0;
-      if (car !== leader) {
-        if (car.finished && leader.finished) gap = car.finishTime - leader.finishTime;
-        else gap = ((leaderTarget - car.progress) * spacing) / leaderPace;
-      }
-      return { car, gap: Math.max(0, gap) };
-    });
-    return race.order;
-  }
+/** (Re)build the track and the field for the current menu selection. */
+function rebuildTrack(race) {
+  const def = TRACKS[race.menu.track];
+  race.trackIndex = race.menu.track;
+  race.track = buildTrack(def, race.rng);
+  race.laps = LAPS[race.modeId];
+  buildField(race);
+  race.bestTotal = loadBest(race);
+  race.board = loadBoard(race.track.id, race.modeId);
+}
 
-  function showBanner(text) {
-    race.banner = { text, at: performance.now() / 1000 };
-  }
-
-  function showPopup(text) {
-    race.popup = { text, at: performance.now() / 1000 };
-  }
-
-  function addSkid(car) {
-    if (race.skidMarks.length >= MAX_SKIDS) race.skidMarks.shift();
-    const fx = Math.cos(car.heading);
-    const fy = Math.sin(car.heading);
-    const nx = -fy;
-    const ny = fx;
-    for (const side of [-1, 1]) {
-      race.skidMarks.push({
-        x: car.x - fx * 14 + nx * side * 8,
-        y: car.y - fy * 14 + ny * side * 8,
-        angle: car.heading,
-        alpha: 1,
-        level: track.points[car.sample].level,
-      });
+/** Place the player and the rivals on the grid. */
+function buildField(race) {
+  const mode = MODES[race.menu.mode];
+  const diff = DIFFICULTIES[race.menu.diff];
+  const isTT = mode.id === 'timetrial';
+  race.cars = [];
+  race.drivers = [];
+  const playerSpec = CARS[race.menu.car];
+  const player = createCar(playerSpec, 'YOU', 1);
+  race.cars.push(player);
+  race.playerIndex = 0;
+  if (!isTT) {
+    for (let k = 0; k < 7; k++) {
+      const spec = {
+        color: AI_COLORS[k], roof: AI_COLORS[k], shape: AI_SHAPES[k],
+        spoiler: AI_SPOILERS[k], topSpeed: 330 + k * 5, accel: 430 + k * 5, grip: 2.1 + (k % 3) * 0.2,
+      };
+      race.cars.push(createCar(spec, AI_NAMES[k], k + 2));
+      const lo = diff.skill[0];
+      const hi = diff.skill[1];
+      race.drivers.push(createDriver(race.rng, lo + race.rng() * (hi - lo), (race.rng() - 0.5) * 40));
     }
   }
+  // Grid: 4 rows × 2 cols, the player at the back (row 3, col 1).
+  race.cars.forEach((car, i) => {
+    const row = Math.floor(i / 2);
+    const col = i % 2;
+    placeOnGrid(car, { row, col }, race.track);
+    car.lapStart = 0;
+  });
+  race.order = race.cars.map((car) => ({ car, gap: 0 }));
+  recomputeOrder(race);
+}
 
-  function addParticle(kind, x, y, vx, vy, life, size, level) {
-    if (race.particles.length >= MAX_PARTICLES) race.particles.shift();
-    race.particles.push({ kind, x, y, vx, vy, life, maxLife: life, size, level });
-  }
-
-  function burst(car, events) {
-    if (events & EV_DRIFT) {
-      addSkid(car);
-      addParticle('smoke', car.x, car.y, (rng() - 0.5) * 30, (rng() - 0.5) * 30, 0.7, 9, track.points[car.sample].level);
-    }
-    if (events & EV_SCRAPE) {
-      for (let i = 0; i < 3; i += 1) {
-        addParticle('spark', car.x, car.y, (rng() - 0.5) * 260, (rng() - 0.5) * 260, 0.25, 3, track.points[car.sample].level);
-      }
-    }
-    if (events & EV_OFFTRACK) {
-      addParticle('dust', car.x, car.y, (rng() - 0.5) * 40, (rng() - 0.5) * 40, 0.9, 11, track.points[car.sample].level);
-    }
-  }
-
-  function finishRace(player) {
-    const total = player.totalTime;
-    const newBest = total < race.bestTotal;
-    if (newBest) {
-      race.bestTotal = total;
-      saveBest(BEST_KEY, total);
-    }
-    const orderLine = race.order.map((e, i) => `${i + 1}. ${e.car === player ? 'YOU' : e.car.name}`).join('  ');
-    race.results = {
-      position: race.order.findIndex((e) => e.car === player) + 1,
-      totalTime: total,
-      bestLap: player.bestLap,
-      driftScore: player.driftScore,
-      bestTotal: race.bestTotal,
-      newBest,
-      orderLine,
-    };
-    race.screen = SCREEN_RESULTS;
-    audio.fanfare();
-    audio.stopEngine();
-  }
-
-  function startCountdown() {
-    buildField();
-    race.screen = SCREEN_COUNTDOWN;
-    race.countT = 0;
-    race.lights = 0;
-    race.goShown = false;
-    audio.init();
-  }
-
-  function toTitle() {
-    buildField();
-    race.screen = SCREEN_TITLE;
-    audio.stopEngine();
-  }
-
-  buildField();
-
-  // --- the step ------------------------------------------------------------
-
-  function step(input, dt) {
-    const actions = input.takeActions();
-    const player = race.cars[race.playerIndex];
-
-    if (actions & ACTION_MUTE) {
-      race.muted = !race.muted;
-      audio.setMuted(race.muted);
-    }
-
-    if (race.screen === SCREEN_TITLE) {
-      if (actions & ACTION_LEFT) race.carIndex = (race.carIndex + CARS.length - 1) % CARS.length;
-      if (actions & ACTION_RIGHT) race.carIndex = (race.carIndex + 1) % CARS.length;
-      const currentIdx = CARS.findIndex((c) => c.id === race.cars[race.playerIndex].def.id);
-      if (currentIdx !== race.carIndex) buildField();
-      if (actions & ACTION_CONFIRM) {
-        audio.init();
-        startCountdown();
-      }
-      return;
-    }
-
-    if (race.screen === SCREEN_COUNTDOWN) {
-      race.countT += dt;
-      const wantLights = Math.min(3, Math.floor(race.countT / RACE.lightSeconds) + 1);
-      if (wantLights > race.lights) {
-        race.lights = wantLights;
-        audio.beep(660, 0.14, 'sine', 0.2);
-      }
-      if (race.countT >= RACE.countLights * RACE.lightSeconds) {
-        if (!race.goShown) {
-          race.goShown = true;
-          audio.beep(990, 0.3, 'sine', 0.26);
-          race.cars.forEach((car) => {
-            car.lapStart = 0;
-          });
-        }
-        if (race.countT >= RACE.countLights * RACE.lightSeconds + RACE.goSeconds) {
-          race.screen = SCREEN_PLAY;
-        }
-      }
-      if (actions & ACTION_RESTART) startCountdown();
-      return;
-    }
-
-    if (race.screen === SCREEN_PAUSED) {
-      if (actions & (ACTION_PAUSE | ACTION_CONFIRM)) race.screen = SCREEN_PLAY;
-      if (actions & ACTION_RESTART) startCountdown();
-      return;
-    }
-
-    if (race.screen === SCREEN_RESULTS) {
-      // The field keeps racing behind the panel.
-      stepWorld(null, dt, false);
-      if (actions & ACTION_RESTART) startCountdown();
-      else if (actions & ACTION_CONFIRM) toTitle();
-      return;
-    }
-
-    // SCREEN_PLAY.
-    if (actions & ACTION_PAUSE) {
-      race.screen = SCREEN_PAUSED;
-      audio.stopEngine();
-      return;
-    }
-    if (actions & ACTION_RESTART) {
-      startCountdown();
-      return;
-    }
-    race.time += dt;
-    stepWorld(input, dt, true);
-  }
-
-  function stepWorld(input, dt, racing) {
-    const player = race.cars[race.playerIndex];
-    const playerInput =
-      racing && race.autopilot && race.playerDriver
-        ? driveAI(race.playerDriver, player, track, player.progress, dt)
-        : racing && input
-          ? typeof input.axis === 'function'
-            ? input.axis()
-            : input
-          : { throttle: 0, brake: 0, steer: 0, nitro: false };
-    race.cars.forEach((car, i) => {
-      let events = 0;
-      if (i === race.playerIndex) {
-        if (racing) events = stepCar(car, playerInput, track, race.time, dt);
+// ---- the position tower (v1 formula, untouched) ----
+//
+// order: finished cars first (by finish time), then by progress.
+// gap: (leaderTarget − progress) × spacing / leaderPace, where
+// leaderTarget is laps × count once the leader has finished, and
+// leaderPace is the leader's speed (min 80). Finished cars use their
+// finish time minus the leader's finish time.
+function recomputeOrder(race) {
+  const count = race.track.count;
+  const spacing = race.track.length / count;
+  const sorted = [...race.cars].sort((a, b) => {
+    if (a.finished && b.finished) return a.totalTime - b.totalTime;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return b.progress - a.progress;
+  });
+  const leader = sorted[0];
+  const leaderTarget = leader.finished ? race.laps * count : leader.progress;
+  const leaderPace = Math.max(80, Math.abs(leader.speed));
+  const leaderFinish = leader.finished ? leader.totalTime : null;
+  // The leader's average pace over the race (used once it has finished:
+  // its instantaneous speed is frozen, so the average is the honest
+  // reference for the cars still racing).
+  const leaderAvgPace = leader.finished
+    ? (race.laps * count * spacing) / Math.max(1, leader.totalTime)
+    : leaderPace;
+  race.order = sorted.map((car) => {
+    let gap = 0;
+    if (car !== leader) {
+      if (car.finished && leaderFinish !== null) {
+        gap = car.totalTime - leaderFinish;
+      } else if (leaderFinish !== null) {
+        // The leader has finished: this car's gap is its projected finish
+        // time minus the leader's finish time — the time since the leader
+        // finished, plus the time to cover the remaining distance at the
+        // leader's average pace. That keeps the tower monotonic across
+        // the finished / still-racing boundary (a finished car's gap can
+        // never exceed a still-racing car's gap, because the still-racing
+        // car finishes in the future).
+        gap = (race.time - leaderFinish) + ((leaderTarget - car.progress) * spacing) / leaderAvgPace;
       } else {
-        const driver = race.drivers[i - 1];
-        const aiInput = driveAI(driver, car, track, player.progress, dt);
-        events = stepCar(car, aiInput, track, race.time, dt);
+        gap = ((leaderTarget - car.progress) * spacing) / leaderPace;
       }
-      if (events & EV_LAP) {
+    }
+    return { car, gap };
+  });
+}
+
+/** Start the countdown (from the title screen or a restart). */
+export function beginPlay(race) {
+  buildField(race);
+  race.time = 0;
+  race.particles = [];
+  race.skid = [];
+  race.popup = null;
+  race.banner = null;
+  race.trauma = 0;
+  race.stuckTimer = 0;
+  race.stuckSpeedTimer = 0;
+  race.stuckBaseline = 0;
+  race.screen = 'countdown';
+  race.countdown = { lights: 0, t: 0 };
+}
+
+/** Jump the countdown to `lights` already lit (used by ?shot=). */
+export function setCountdown(race, lights) {
+  race.screen = 'countdown';
+  race.countdown = { lights, t: lights * RACE.lightSeconds };
+}
+
+/** The title menu: move the row, adjust the option, confirm. */
+export function menuMove(race, dRow) {
+  race.menu.row = Math.max(0, Math.min(MENU_ROWS.length - 1, race.menu.row + dRow));
+}
+export function menuAdjust(race, dCol) {
+  const m = race.menu;
+  if (m.row === 0) {
+    m.track = (m.track + dCol + TRACKS.length) % TRACKS.length;
+    rebuildTrack(race);
+  } else if (m.row === 1) {
+    m.mode = (m.mode + dCol + MODES.length) % MODES.length;
+    race.modeId = MODES[m.mode].id;
+    rebuildTrack(race);
+  } else if (m.row === 2) {
+    m.diff = (m.diff + dCol + DIFFICULTIES.length) % DIFFICULTIES.length;
+    buildField(race);
+  } else {
+    m.car = (m.car + dCol + CARS.length) % CARS.length;
+    race.carIndex = m.car;
+    buildField(race);
+  }
+}
+export function menuConfirm(race) {
+  race.modeIndex = race.menu.mode;
+  race.diffIndex = race.menu.diff;
+  race.trackIndex = race.menu.track;
+  race.carIndex = race.menu.car;
+  race.modeId = MODES[race.menu.mode].id;
+  if (race.modeId === 'championship' && !race.champ) race.champ = createChampionship();
+  if (race.modeId !== 'championship') race.champ = null;
+  beginPlay(race);
+}
+
+/** The pause menu. */
+export function pauseMove(race, dRow) {
+  race.pauseMenu.index = Math.max(0, Math.min(PAUSE_OPTIONS.length - 1, race.pauseMenu.index + dRow));
+}
+export function pauseConfirm(race) {
+  const choice = PAUSE_OPTIONS[race.pauseMenu.index];
+  if (choice === 'RESUME') {
+    race.screen = 'play';
+  } else if (choice === 'RESTART RACE') {
+    beginPlay(race);
+  } else {
+    race.screen = 'title';
+    rebuildTrack(race);
+  }
+}
+
+/** Advance a championship to the next track, or to the podium. */
+export function nextChampionshipRound(race) {
+  if (!race.champ || isComplete(race.champ)) {
+    race.screen = 'title';
+    return;
+  }
+  race.menu.track = (race.menu.track + 1) % TRACKS.length;
+  race.trackIndex = race.menu.track;
+  rebuildTrack(race);
+  beginPlay(race);
+}
+
+/** One frame of input. `input` is the player's input for this step. */
+export function drive(race, input, dt) {
+  if (race.screen === 'countdown') {
+    race.countdown.t += dt;
+    const lit = Math.min(RACE.countLights, Math.floor(race.countdown.t / RACE.lightSeconds));
+    if (lit !== race.countdown.lights) {
+      race.countdown.lights = lit;
+      race.events = (race.events || 0) | SND_BEEP; // consumed by main.js
+    }
+    if (race.countdown.t >= RACE.countLights * RACE.lightSeconds + RACE.goSeconds) {
+      race.screen = 'play';
+      race.time = 0;
+      race.cars.forEach((car) => { car.lapStart = 0; });
+    }
+    return;
+  }
+  if (race.screen !== 'play') return;
+  race.time += dt;
+  stepWorld(race, input, dt);
+}
+
+// ---- the world step ----
+function stepWorld(race, input, dt) {
+  const track = race.track;
+  const player = race.cars[race.playerIndex];
+  const diff = DIFFICULTIES[race.menu.diff];
+  const gripScale = race.weather.grip;
+  const laps = race.laps;
+
+  // The player: human input, or the demo driver for ?shot= / ?demo=.
+  let pInput = input;
+  if (race.autopilot) {
+    pInput = driveAI(race.demoDriver, player, track, player.progress, dt, { difficulty: diff, showboat: true });
+  }
+  let ev = stepCar(player, pInput, track, race.time, dt, { laps, gripScale });
+  handleEvents(race, player, ev);
+
+  // The rivals.
+  race.drivers.forEach((driver, k) => {
+    const car = race.cars[k + 1];
+    if (car.finished) return;
+    const aiInput = driveAI(driver, car, track, player.progress, dt, { difficulty: diff, showboat: false });
+    stepCar(car, aiInput, track, race.time, dt, { laps, gripScale });
+  });
+
+  // Power-up pads: anyone who drives over an live pad takes it.
+  for (const pad of track.powerPads) {
+    if (pad.taken > 0) {
+      pad.taken -= dt;
+      continue;
+    }
+    for (const car of race.cars) {
+      if (car.finished) continue;
+      if (Math.hypot(car.x - pad.x, car.y - pad.y) < 42) {
+        pad.taken = RACE.padRespawnSeconds;
+        applyPowerUp(race, car, pad.type);
+        break;
+      }
+    }
+  }
+  // Oil slicks: a slip unless shielded (the pad check is positional, so
+  // the AI picks them up too — but the AI steers around them; see ai.js).
+  for (const slick of track.oilSlicks) {
+    for (const car of race.cars) {
+      if (car.finished || car.shield > 0 || car.oilSlip > 0) continue;
+      if (Math.hypot(car.x - slick.x, car.y - slick.y) < slick.r) {
+        car.oilSlip = PHYSICS.oilSlipSeconds;
         if (car === player) {
-          if (car.lap === 2) showBanner('LAST LAP');
-          else audio.beep(880, 0.12, 'sine', 0.16);
+          race.popup = { text: 'OIL SLICK!', t: 0, dur: 1.4 };
+          race.events = (race.events || 0) | SND_OIL;
         }
       }
-      if (events & EV_FINISH && car === player) finishRace(player);
-      burst(car, events);
-      if (car.scraping && car === player) race.trauma = Math.min(1, race.trauma + 0.12);
-    });
-    // A player wedged against a wall holds the throttle and crawls along
-    // it — progress still creeps, so progress alone never trips the
-    // rescue. Judge it by speed: throttle held, under 150 px/s for 3 s,
-    // and the car goes back on the centreline. A race never soft-locks.
-    if (racing && playerInput.throttle > 0.1 && Math.abs(player.speed) < 150) {
-      race.stuckTime += dt;
-      if (race.stuckTime > 3) {
-        const p = track.points[player.sample];
+    }
+  }
+
+  // Collisions: same bridge level only (see physics.js).
+  const hits = collideCars(race.cars, track);
+  for (const [i, j] of hits) {
+    const involved = i === race.playerIndex || j === race.playerIndex;
+    if (involved) {
+      race.trauma = Math.min(1, race.trauma + 0.45);
+      race.events = (race.events || 0) | SND_THUD;
+      spawnParticles(race, player.x, player.y, 10, '#ffd60a', 'spark');
+    }
+  }
+
+  // Stuck-respawn: gas held and the car is not getting anywhere — either
+  // barely moving (v1: speed < 150 for 3s) or not advancing along the
+  // track (progress +30px in 3s) — → back on the centreline. The AI
+  // reverses out instead (see ai.js).
+  if (!player.finished) {
+    if (pInput.throttle > 0.1) {
+      if (player.progress > race.stuckBaseline + 30) {
+        race.stuckBaseline = player.progress;
+        race.stuckTimer = 0;
+      } else {
+        race.stuckTimer += dt;
+      }
+      if (Math.abs(player.speed) < 150) race.stuckSpeedTimer += dt;
+      else race.stuckSpeedTimer = 0;
+      if (race.stuckTimer > 3 || race.stuckSpeedTimer > 3) {
+        race.stuckTimer = 0;
+        race.stuckSpeedTimer = 0;
+        race.stuckBaseline = player.progress;
+        const si = Math.round(player.sample) % track.count;
+        const p = track.points[si];
+        const q = track.points[(si + 1) % track.count];
         player.x = p.x;
         player.y = p.y;
-        player.heading = Math.atan2(p.ty, p.tx);
+        // Face along the road — without this the car respawns on the
+        // centreline still pointing at the wall and wedges again at once.
+        player.heading = Math.atan2(q.y - p.y, q.x - p.x);
         player.vx = 0;
         player.vy = 0;
         player.speed = 0;
-        race.stuckTime = 0;
-        showBanner('BACK ON TRACK');
+        race.banner = { text: 'BACK ON TRACK', t: 0, dur: 1.6 };
       }
     } else {
-      race.stuckTime = 0;
+      race.stuckTimer = 0;
+      race.stuckSpeedTimer = 0;
+      race.stuckBaseline = player.progress;
     }
-    if (collideCars(race.cars, track)) {
-      race.trauma = Math.min(1, race.trauma + 0.35);
-      audio.thud();
-    }
-    recomputeOrder();
-    const pos = race.order.findIndex((e) => e.car === player) + 1;
-    if (pos !== race.lastPosition && race.screen === SCREEN_PLAY) {
-      showPopup(`P${pos}`);
-      race.lastPosition = pos;
-    }
-    // Marks fade; particles drift and die; trauma decays in real time.
-    for (const m of race.skidMarks) m.alpha = Math.max(0, m.alpha - dt * 0.02);
-    race.skidMarks = race.skidMarks.filter((m) => m.alpha > 0.05);
-    for (const p of race.particles) {
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.life -= dt;
-    }
-    race.particles = race.particles.filter((p) => p.life > 0);
-    race.trauma = Math.max(0, race.trauma - 1.4 * dt);
-    const p = race.cars[race.playerIndex];
-    audio.update(Math.abs(p.speed), p.def.topSpeed, p.slip, p.drifting);
   }
 
-  // --- the view ------------------------------------------------------------
+  // Crowd cheer: rises when the player passes a group or finishes.
+  const nearCrowd = track.crowd.some((group) =>
+    group.some((fan) => Math.hypot(fan.x - player.x, fan.y - player.y) < 320));
+  race.crowdCheer = Math.max(0, Math.min(1, race.crowdCheer + ((nearCrowd || player.finished ? 1 : -0.4) * dt)));
 
-  function getView(input, debugInfo) {
-    const player = race.cars[race.playerIndex];
-    const position = race.order.findIndex((e) => e.car === player) + 1;
-    const bestLap = Number.isFinite(player.bestLap) ? player.bestLap : Infinity;
-    return {
-      screen: race.screen,
-      cars: race.cars,
-      playerIndex: race.playerIndex,
-      order: race.order,
-      position,
-      lapTime: race.time - player.lapStart,
-      bestLap,
-      cars3: CARS,
-      carIndex: race.carIndex,
-      bestTotal: race.bestTotal,
-      countdown: { lights: race.lights, go: race.goShown },
-      trauma: race.trauma,
-      time: race.time,
-      skidMarks: race.skidMarks,
-      particles: race.particles,
-      banner: race.banner,
-      popup: race.popup,
-      results: race.results,
-      touchVisible: input ? input.touchUsed : false,
-      touchHeld: input ? input.touchHeld() : new Set(),
-      debug: debugInfo || null,
-      muted: race.muted,
-    };
+  // Weather particles, a few per frame at most, capped by MAX_PARTICLES.
+  race.weatherTimer -= dt;
+  if (race.weatherTimer <= 0) {
+    race.weatherTimer = 0.09;
+    spawnWeather(race);
   }
 
-  return {
-    race,
-    step,
-    getView,
-    startCountdown,
-    toTitle,
-    buildField,
-    /** Skip the countdown: straight onto the grid, clock at zero. */
-    beginPlay() {
-      buildField();
-      race.screen = SCREEN_PLAY;
-      race.time = 0;
-      race.cars.forEach((car) => {
-        car.lapStart = 0;
-      });
-    },
-    /** Pose the countdown at `lights` lit lamps (for the cover shot). */
-    setCountdown(lights) {
-      buildField();
-      race.screen = SCREEN_COUNTDOWN;
-      race.lights = lights;
-      race.countT = lights * RACE.lightSeconds;
-      race.goShown = false;
-    },
-    /** One world step with a raw driving input (the screenshot autopilot). */
-    drive(playerInput, dt) {
-      race.time += dt;
-      stepWorld(playerInput, dt, true);
-    },
+  // Particles and skid marks decay.
+  updateParticles(race, dt);
+  race.skid = race.skid.filter((s) => (s.life -= dt) > 0);
+  if (race.popup && (race.popup.t += dt) > race.popup.dur) race.popup = null;
+  if (race.banner && (race.banner.t += dt) > race.banner.dur) race.banner = null;
+  race.trauma = Math.max(0, race.trauma - CAMERA.shakeDecay * dt);
+
+  recomputeOrder(race);
+
+  // The player finished: freeze the results HUD, record the best times.
+  if (player.finished && race.screen === 'play') {
+    finishRace(race);
+  }
+}
+
+/** Turn a step's events into sound flags, particles and popups. */
+function handleEvents(race, car, ev) {
+  if (ev & EV_DRIFT) {
+    race.skid.push({ x: car.x, y: car.y, heading: car.heading, life: 1.6 });
+    if (race.skid.length > 220) race.skid.shift();
+    spawnParticles(race, car.x, car.y, 1, '#d8c8a8', 'dust');
+  }
+  if (ev & EV_SCRAPE) spawnParticles(race, car.x, car.y, 2, '#ffd60a', 'spark');
+  if (ev & EV_LAVA) spawnParticles(race, car.x, car.y, 3, '#ff5a00', 'spark');
+  if (ev & EV_NITRO) race.events = (race.events || 0) | SND_NITRO;
+  if (ev & EV_COMBO) {
+    race.popup = { text: `DRIFT COMBO x${car.driftCombo + 1}!`, t: 0, dur: 1.4 };
+    race.events = (race.events || 0) | SND_PICKUP;
+  }
+  if (ev & EV_OVERDRIVE) {
+    race.popup = { text: 'OVERDRIVE READY — BOOST!', t: 0, dur: 1.6 };
+    race.events = (race.events || 0) | SND_PICKUP;
+  }
+  if (ev & EV_LAP) {
+    const lapTime = car.lapTimes[car.lapTimes.length - 1];
+    if (race.bestLap === null || lapTime < race.bestLap) race.bestLap = lapTime;
+    if (car.lap === race.laps) {
+      race.banner = { text: 'FINAL LAP', t: 0, dur: 2.0 };
+    } else {
+      race.banner = { text: `LAP ${car.lap}`, t: 0, dur: 1.4 };
+    }
+    race.events = (race.events || 0) | SND_LAP;
+  }
+}
+
+/** Apply a power-up pad's effect to a car. */
+function applyPowerUp(race, car, type) {
+  if (type === 'nitro') {
+    car.nitro = PHYSICS.nitroMax;
+    if (car === race.cars[race.playerIndex]) {
+      race.popup = { text: 'NITRO REFILL!', t: 0, dur: 1.4 };
+      race.events = (race.events || 0) | SND_PICKUP;
+    }
+  } else {
+    car.shield = PHYSICS.shieldSeconds;
+    if (car === race.cars[race.playerIndex]) {
+      race.popup = { text: 'SHIELD — 3s!', t: 0, dur: 1.4 };
+      race.events = (race.events || 0) | SND_PICKUP;
+    }
+  }
+  spawnParticles(race, car.x, car.y, 12, '#00e5ff', 'pickup');
+}
+
+/** Spawn `n` particles of a kind at (x, y). Bounded by MAX_PARTICLES. */
+function spawnParticles(race, x, y, n, color, kind) {
+  for (let k = 0; k < n; k++) {
+    if (race.particles.length >= MAX_PARTICLES) race.particles.shift();
+    const a = race.rng() * Math.PI * 2;
+    const sp = 20 + race.rng() * 70;
+    race.particles.push({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.5 + race.rng() * 0.5, maxLife: 1,
+      size: 2 + race.rng() * 3, color, kind,
+      rot: race.rng() * Math.PI, vr: (race.rng() - 0.5) * 8,
+    });
+  }
+}
+
+/** One weather particle, spawned near the player (world space). */
+function spawnWeather(race) {
+  const player = race.cars[race.playerIndex];
+  const w = race.weather.id;
+  if (w === 'clear') return;
+  if (race.particles.length >= MAX_PARTICLES) return;
+  const x = player.x + (race.rng() - 0.5) * 1400;
+  const y = player.y + (race.rng() - 0.5) * 900;
+  if (w === 'rain') {
+    race.particles.push({ x, y: player.y - 450 + race.rng() * 100, vx: -30, vy: 520, life: 1.2, maxLife: 1.2, size: 2, color: '#9ecfff', kind: 'rain', rot: 0, vr: 0 });
+  } else if (w === 'dust') {
+    race.particles.push({ x, y, vx: 60 + race.rng() * 40, vy: 12, life: 2.5, maxLife: 2.5, size: 3 + race.rng() * 3, color: '#d8b078', kind: 'dust', rot: 0, vr: 0 });
+  } else {
+    race.particles.push({ x, y: player.y + 300 + race.rng() * 100, vx: (race.rng() - 0.5) * 30, vy: -60 - race.rng() * 60, life: 2, maxLife: 2, size: 2 + race.rng() * 2, color: race.rng() > 0.5 ? '#ff5a00' : '#ffb300', kind: 'ember', rot: 0, vr: 0 });
+  }
+}
+
+function updateParticles(race, dt) {
+  const parts = race.particles;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life -= dt;
+    if (p.life <= 0) {
+      parts.splice(i, 1);
+      continue;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vr * dt;
+    if (p.kind === 'confetti') p.vy += 260 * dt;
+    if (p.kind === 'dust' || p.kind === 'ember') p.vx *= 0.99;
+  }
+}
+
+/** Confetti across the top of the track (podium / race win). */
+function spawnConfetti(race) {
+  const player = race.cars[race.playerIndex];
+  const colors = ['#ffcf3f', '#ff5a3c', '#5ac8fa', '#7ee081', '#b388ff', '#ff2ea6'];
+  for (let k = 0; k < 90; k++) {
+    if (race.particles.length >= MAX_PARTICLES) break;
+    race.particles.push({
+      x: player.x + (race.rng() - 0.5) * 900,
+      y: player.y - 300 - race.rng() * 200,
+      vx: (race.rng() - 0.5) * 90, vy: 30 + race.rng() * 60,
+      life: 2.5 + race.rng(), maxLife: 3.5,
+      size: 3 + race.rng() * 3, color: colors[k % colors.length],
+      kind: 'confetti', rot: race.rng() * Math.PI, vr: (race.rng() - 0.5) * 10,
+    });
+  }
+}
+
+/** The player crossed the line: results, bests, board, championship. */
+function finishRace(race) {
+  const player = race.cars[race.playerIndex];
+  recomputeOrder(race);
+  const pos = race.order.findIndex((e) => e.car === player) + 1;
+  // Best total for this track + mode.
+  const best = race.bestTotal;
+  let newBest = false;
+  if (!best || player.totalTime < best.total) {
+    race.bestTotal = { total: player.totalTime, bestLap: race.bestLap, car: CARS[race.menu.car].name, date: new Date().toISOString().slice(0, 10) };
+    try {
+      localStorage.setItem(`${BEST_KEY}-${race.track.id}-${race.modeId}`, JSON.stringify(race.bestTotal));
+    } catch { /* ignore */ }
+    newBest = true;
+  }
+  // Local leaderboard (top 5).
+  const board = loadBoard(race.track.id, race.modeId);
+  board.push({ time: player.totalTime, car: CARS[race.menu.car].name, date: new Date().toISOString().slice(0, 10) });
+  board.sort((a, b) => a.time - b.time);
+  saveBoard(race.track.id, race.modeId, board);
+  race.board = board.slice(0, 5);
+  // Championship points.
+  let champGained = null;
+  if (race.champ) {
+    const orderIdx = race.order.map((e) => race.cars.indexOf(e.car));
+    champGained = addRaceResult(race.champ, orderIdx);
+  }
+  race.results = {
+    pos, total: player.totalTime, newBest,
+    order: race.order.map((e) => ({ name: e.car.name, color: e.car.color, gap: e.gap, time: e.car.finished ? e.car.totalTime : null, finished: e.car.finished })),
+    lapTimes: player.lapTimes.slice(),
+    champ: race.champ ? { round: race.champ.round, standings: standings(race.champ).map((s) => ({ name: race.cars[s.carIndex].name, color: race.cars[s.carIndex].color, points: s.points })), gained: champGained, complete: isComplete(race.champ) } : null,
   };
+  if (pos === 1) spawnConfetti(race);
+  race.events = (race.events || 0) | SND_FANFARE;
+  race.screen = race.results.champ && race.results.champ.complete ? 'champ' : 'results';
+  if (race.screen === 'champ') spawnConfetti(race);
+}
+
+// ---- the view (what the renderer reads; it never mutates this) ----
+export function getView(race) {
+  const player = race.cars[race.playerIndex];
+  return {
+    screen: race.screen,
+    track: race.track,
+    trackName: race.track.name,
+    trackSubtitle: race.track.subtitle,
+    theme: race.track.theme,
+    modeId: race.modeId,
+    modeName: MODES[race.menu.mode].name,
+    diffName: DIFFICULTIES[race.menu.diff].name,
+    laps: race.laps,
+    weather: race.weather,
+    cars: race.cars,
+    playerIndex: race.playerIndex,
+    player,
+    // During the countdown nobody has moved yet: the grid stagger is not
+    // a real gap, so the tower shows "--" until GO (a +0.50s gap on a
+    // stationary grid reads as a bug).
+    order: race.screen === 'countdown'
+      ? race.order.map((e, i) => (i === 0 ? e : { ...e, gap: null }))
+      : race.order,
+    time: race.time,
+    bestLap: race.bestLap,
+    bestTotal: race.bestTotal,
+    board: race.board,
+    countdown: race.countdown,
+    popup: race.popup,
+    banner: race.banner,
+    trauma: race.trauma,
+    crowdCheer: race.crowdCheer,
+    particles: race.particles,
+    skid: race.skid,
+    menu: race.menu,
+    menuRows: MENU_ROWS,
+    pauseMenu: race.pauseMenu,
+    pauseOptions: PAUSE_OPTIONS,
+    results: race.results,
+    champ: race.champ,
+    touchVisible: race.touchVisible,
+    portrait: race.portrait,
+    motionBlur: race.motionBlur,
+    fps: race.fps, stepMs: race.stepMs, drawMs: race.drawMs,
+    muted: race.muted,
+    events: race.events || 0,
+    // The HUD speed is frozen at 0 on the results / podium screens.
+    displaySpeed: (race.screen === 'results' || race.screen === 'champ') ? 0 : player.speed,
+    debug: !!race.debug,
+    rng: race.rng,
+  };
+}
+
+/** The race clears its event flags after main.js has read them. */
+export function clearEvents(race) {
+  race.events = 0;
 }

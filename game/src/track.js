@@ -1,164 +1,268 @@
-// DUSTLINE GP — the circuit.
+// DUSTLINE GP v2 — the circuits.
 //
-// One job: the figure-8 canyon track. It samples a Gerono lemniscate into a
-// dense centreline, measures it (length, tangents, curvature ahead, lap
-// gates, the bridge level) and scatters the canyon decorations. Nothing
-// here moves; the race reads this table every step.
+// One job: the three tracks. Each is a closed Catmull-Rom spline through
+// its control points, sampled into a dense centreline, then measured
+// (length, tangents, curvature ahead, lap gates, bridge decks, tunnel,
+// lava pools, power-up pads, oil slicks) with per-theme decorations and
+// spectators scattered beside the road. Nothing here knows about cars.
 
-import { TRACK } from './config.js';
-import { range } from './random.js';
+import { THEMES } from './config.js';
 
-const TAU = Math.PI * 2;
-
-/** HUD keeps these two loop interiors clear; decor never lands in them. */
+// Rectangles the HUD panels sit over: no decor inside them, so nothing
+// pokes out from behind a panel. (The road may pass through — the panel
+// is drawn over it, which is fine.)
 const KEEP_CLEAR = [
-  { x: 190, y: 225, w: 300, h: 290 }, // left loop: minimap + lap times
-  { x: 790, y: 225, w: 300, h: 290 }, // right loop: position tower
+  { x: 190, y: 225, w: 300, h: 290 },
+  { x: 790, y: 225, w: 300, h: 290 },
 ];
+const SAMPLES_PER_SEG = 48;
 
-/**
- * Sample the lemniscate. One sample per step of t; each carries its
- * position, unit tangent, unit normal, distance along the loop and the
- * bridge level (1 = on the overpass deck, 0 = on the ground).
- */
-export function buildTrack(rng) {
-  const n = TRACK.samples;
+/** Closed Catmull-Rom spline through `points`, `SAMPLES_PER_SEG` per span. */
+function catmullRom(points) {
   const pts = [];
-  for (let i = 0; i < n; i += 1) {
-    const t = (i / n) * TAU;
-    const x = TRACK.cx + TRACK.a * Math.cos(t);
-    const y = TRACK.cy + TRACK.b * Math.sin(t) * Math.cos(t);
-    // Tangent: dx/dt = -a sin t, dy/dt = b (cos^2 t - sin^2 t).
-    let tx = -TRACK.a * Math.sin(t);
-    let ty = TRACK.b * (Math.cos(t) * Math.cos(t) - Math.sin(t) * Math.sin(t));
-    const len = Math.hypot(tx, ty) || 1;
-    tx /= len;
-    ty /= len;
-    // The second pass through the centre (the second loop, t in (PI, 2PI))
-    // rides the bridge; the first pass runs underneath it.
-    const nearCentre = Math.hypot(x - TRACK.cx, y - TRACK.cy) < TRACK.bridgeRadius;
-    const level = nearCentre && t > Math.PI && t < TAU ? 1 : 0;
-    pts.push({ x, y, tx, ty, nx: -ty, ny: tx, level, dist: 0, bend: 0 });
+  const n = points.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = points[(i - 1 + n) % n];
+    const p1 = points[i];
+    const p2 = points[(i + 1) % n];
+    const p3 = points[(i + 2) % n];
+    for (let j = 0; j < SAMPLES_PER_SEG; j++) {
+      const t = j / SAMPLES_PER_SEG;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      pts.push({
+        x: 0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+        y: 0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+      });
+    }
   }
-  // Cumulative distance along the loop.
-  let total = 0;
-  for (let i = 0; i < n; i += 1) {
-    const a = pts[i];
-    const b = pts[(i + 1) % n];
-    total += Math.hypot(b.x - a.x, b.y - a.y);
-    pts[(i + 1) % n].dist = total;
+  return pts;
+}
+
+/** The contiguous sample run around `hint` that stays within 60px of (cx, cy). */
+function deckRange(points, cx, cy, hint) {
+  const n = points.length;
+  const at = (i) => points[((i % n) + n) % n];
+  const d = (i) => Math.hypot(at(i).x - cx, at(i).y - cy);
+  if (d(hint) >= 60) return null;
+  let start = hint;
+  let end = hint;
+  while (d(start - 1) < 60 && start - 1 > hint - 80) start -= 1;
+  while (d(end + 1) < 60 && end + 1 < hint + 80) end += 1;
+  return { start: ((start % n) + n) % n, end: ((end % n) + n) % n };
+}
+
+/** True when sample `i` lies in the (possibly wrapping) range [start, end]. */
+export function inRange(i, start, end) {
+  return start <= end ? i >= start && i <= end : i >= start || i <= end;
+}
+
+/** Build one track from its config def. `rng` is the seeded random. */
+export function buildTrack(def, rng) {
+  const theme = THEMES[def.theme];
+  const points = catmullRom(def.points);
+  const count = points.length;
+  const dist = new Float64Array(count);
+  const bend = new Float64Array(count);
+  const level = new Uint8Array(count);
+  let length = 0;
+  for (let i = 0; i < count; i++) {
+    const p = points[i];
+    const q = points[(i + 1) % count];
+    length += Math.hypot(q.x - p.x, q.y - p.y);
   }
-  // Bend ahead: how much heading changes over the next ~150 px. The AI
-  // brakes on this number; the player reads it as chevrons.
-  for (let i = 0; i < n; i += 1) {
-    let ahead = i;
+  // Curvature ahead: how much the heading changes over the next ~150px.
+  // The AI and the chevron painter both read this.
+  for (let i = 0; i < count; i++) {
+    const h0 = Math.atan2(points[(i + 1) % count].y - points[i].y, points[(i + 1) % count].x - points[i].x);
+    let j = i;
     let walked = 0;
     while (walked < 150) {
-      const next = (ahead + 1) % n;
-      walked += Math.hypot(pts[next].x - pts[ahead].x, pts[next].y - pts[ahead].y);
-      ahead = next;
+      const k = (j + 1) % count;
+      walked += Math.hypot(points[k].x - points[j].x, points[k].y - points[j].y);
+      j = k;
     }
-    const a = Math.atan2(pts[i].ty, pts[i].tx);
-    const b = Math.atan2(pts[ahead].ty, pts[ahead].tx);
-    let d = b - a;
-    while (d > Math.PI) d -= TAU;
-    while (d < -Math.PI) d += TAU;
-    pts[i].bend = Math.abs(d);
+    const h1 = Math.atan2(points[(j + 1) % count].y - points[j].y, points[(j + 1) % count].x - points[j].x);
+    let dh = h1 - h0;
+    while (dh > Math.PI) dh -= 2 * Math.PI;
+    while (dh < -Math.PI) dh += 2 * Math.PI;
+    bend[i] = Math.abs(dh);
   }
-  // The deck spans the level-1 samples plus a short approach each side,
-  // so it reads as a bridge with ramps instead of a floating slab.
-  let first = -1;
-  let last = -1;
-  for (let i = 0; i < n; i += 1) {
-    if (pts[i].level === 1) {
-      if (first === -1) first = i;
-      last = i;
+  // The start sample is the one nearest the def's start point.
+  let startIndex = 0;
+  let best = Infinity;
+  for (let i = 0; i < count; i++) {
+    const d = Math.hypot(points[i].x - def.start.x, points[i].y - def.start.y);
+    if (d < best) { best = d; startIndex = i; }
+  }
+  // Bridge deck(s): the over-pass sample run around the hint.
+  const decks = [];
+  if (def.deck) {
+    const range = deckRange(points, def.deck.cx, def.deck.cy, def.deck.hint);
+    if (range) {
+      decks.push({ cx: def.deck.cx, cy: def.deck.cy, r: def.deck.r, start: range.start, end: range.end });
+      for (let i = 0; i < count; i++) {
+        if (inRange(i, range.start, range.end)) level[i] = 1;
+      }
     }
   }
-  const deckStart = first === -1 ? 0 : (first - 16 + n) % n;
-  const deckEnd = last === -1 ? 0 : (last + 16) % n;
+  // Neon tunnel: a roof over the road around the hint sample.
+  let tunnel = null;
+  if (def.tunnel) {
+    let hint = 0;
+    let hb = Infinity;
+    for (let i = 0; i < count; i++) {
+      const d = Math.hypot(points[i].x - def.tunnel.hint.x, points[i].y - def.tunnel.hint.y);
+      if (d < hb) { hb = d; hint = i; }
+    }
+    tunnel = { start: (hint - 32 + count) % count, end: (hint + 32) % count, hint };
+  }
+  const track = {
+    id: def.id, name: def.name, subtitle: def.subtitle, theme: def.theme,
+    points, count, length, dist, bend, level,
+    halfWidth: def.halfWidth, startIndex, decks, tunnel,
+    gates: [Math.floor(count / 4), Math.floor(count / 2), Math.floor((3 * count) / 4)],
+    decor: [], crowd: [], lava: [], powerPads: [], oilSlicks: [],
+  };
+  // Lava pools (T3): at the road edge, alternating sides, glowing hazards.
+  if (def.lavaFrac) {
+    def.lavaFrac.forEach((frac, k) => {
+      const s = Math.floor(frac * count);
+      const p = roadPoint(track, s);
+      const side = k % 2 === 0 ? 1 : -1;
+      const nx = -Math.sin(p.heading);
+      const ny = Math.cos(p.heading);
+      track.lava.push({
+        x: p.x + nx * side * def.halfWidth * 0.75,
+        y: p.y + ny * side * def.halfWidth * 0.75,
+        r: 26, sample: s,
+      });
+    });
+  }
+  // Power-up pads (nitro / shield alternating) and oil slicks.
+  (def.powerFrac || []).forEach((frac, k) => {
+    const s = Math.floor(frac * count);
+    const p = roadPoint(track, s);
+    track.powerPads.push({ sample: s, x: p.x, y: p.y, type: k % 2 === 0 ? 'nitro' : 'shield', taken: 0 });
+  });
+  (def.oilFrac || []).forEach((frac) => {
+    const s = Math.floor(frac * count);
+    const p = roadPoint(track, s);
+    track.oilSlicks.push({ sample: s, x: p.x, y: p.y, r: 30 });
+  });
+  scatterDecor(track, rng, theme);
+  scatterCrowd(track, rng);
+  return track;
+}
 
-  const startIdx = Math.round((TRACK.startT / TAU) * n) % n;
-  const gates = [1, 2, 3].map((k) => (startIdx + Math.round((k * n) / 4)) % n);
+/** The centreline point and heading at sample `i` (integer, wraps). */
+export function roadPoint(track, i) {
+  const n = track.count;
+  const a = track.points[((i % n) + n) % n];
+  const b = track.points[((i + 1) % n + n) % n];
+  return { x: a.x, y: a.y, heading: Math.atan2(b.y - a.y, b.x - a.x) };
+}
 
+/** The centreline point and heading at a float sample index `s`. */
+export function sampleAt(track, s) {
+  const n = track.count;
+  const i = Math.floor(s);
+  const f = s - i;
+  const a = track.points[((i % n) + n) % n];
+  const b = track.points[(((i + 1) % n) + n) % n];
+  const c = track.points[(((i + 2) % n) + n) % n];
   return {
-    points: pts,
-    count: n,
-    length: total,
-    startIdx,
-    gates,
-    deckStart,
-    deckEnd,
-    decor: scatterDecor(rng, pts),
+    x: a.x + (b.x - a.x) * f,
+    y: a.y + (b.y - a.y) * f,
+    heading: Math.atan2(c.y - a.y, c.x - a.x),
   };
 }
 
-/** A point on the road: sample `idx`, shifted `lateral` px along its normal. */
-export function roadPoint(track, idx, lateral) {
-  const p = track.points[((idx % track.count) + track.count) % track.count];
-  return { x: p.x + p.nx * lateral, y: p.y + p.ny * lateral };
-}
-
-/**
- * Nearest centreline sample to (x, y), searching a window around `hint`
- * (the car's last sample). A full scan runs only when there is no hint.
- */
+/** The nearest sample to (x, y), searching a window around `hint`. */
 export function nearestSample(track, x, y, hint) {
-  const pts = track.points;
   const n = track.count;
-  let best = hint >= 0 ? hint : 0;
+  let best = hint;
   let bestD = Infinity;
-  const span = hint >= 0 ? 70 : n;
-  for (let k = -span; k <= span; k += 1) {
-    const i = (((hint >= 0 ? hint : 0) + k) % n + n) % n;
-    const dx = pts[i].x - x;
-    const dy = pts[i].y - y;
-    const d = dx * dx + dy * dy;
-    if (d < bestD) {
-      bestD = d;
-      best = i;
+  for (let k = -60; k <= 60; k++) {
+    const i = ((hint + k) % n + n) % n;
+    const p = track.points[i];
+    const d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  // The window can trap the search on a parallel straight; rescan whole
+  // when the best is still far away.
+  if (bestD > 120 * 120) {
+    for (let i = 0; i < n; i++) {
+      const p = track.points[i];
+      const d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+      if (d < bestD) { bestD = d; best = i; }
     }
   }
-  return { index: best, dist: Math.sqrt(bestD) };
+  return best;
 }
 
-/** Signed lateral offset of (x, y) from sample `idx` (positive = left). */
-export function lateralOffset(track, idx, x, y) {
-  const p = track.points[idx];
-  return (x - p.x) * p.nx + (y - p.y) * p.ny;
+/** Signed lateral offset of a car from the centreline (px, + = left). */
+export function lateralOffset(track, car) {
+  const s = nearestSample(track, car.x, car.y, car.sample);
+  const p = track.points[s];
+  const q = track.points[(s + 1) % track.count];
+  const hx = q.x - p.x;
+  const hy = q.y - p.y;
+  const len = Math.hypot(hx, hy) || 1;
+  return ((car.x - p.x) * -hy + (car.y - p.y) * hx) / len;
 }
 
-// --- decorations -----------------------------------------------------------
-
-function inClearRect(x, y) {
-  return KEEP_CLEAR.some((r) => x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h);
+/** True when sample `i` is on a bridge deck (level 1). */
+export function levelOf(track, i) {
+  return track.level[((i % track.count) + track.count) % track.count];
 }
 
-function scatterDecor(rng, pts) {
-  const decor = [];
-  const kinds = ['rock', 'cactus', 'tires', 'rock', 'cactus', 'bones'];
-  for (let tries = 0; tries < 420 && decor.length < 90; tries += 1) {
-    const x = range(rng, 30, 1250);
-    const y = range(rng, 78, 700);
-    if (inClearRect(x, y)) continue;
-    // Keep off the road: check a coarse stride of the centreline.
-    let clear = true;
-    for (let i = 0; i < pts.length; i += 6) {
-      const dx = pts[i].x - x;
-      const dy = pts[i].y - y;
-      if (dx * dx + dy * dy < (TRACK.halfWidth + 34) * (TRACK.halfWidth + 34)) {
-        clear = false;
-        break;
-      }
-    }
-    if (!clear) continue;
-    decor.push({
-      kind: kinds[Math.floor(rng() * kinds.length)],
-      x,
-      y,
-      size: range(rng, 0.7, 1.5),
-      rot: range(rng, 0, TAU),
-    });
+/** True when the car's nearest sample is under a deck or the tunnel roof. */
+export function underOverlay(track, car) {
+  for (const deck of track.decks) {
+    if (Math.hypot(car.x - deck.cx, car.y - deck.cy) < deck.r) return true;
   }
-  return decor;
+  if (track.tunnel && inRange(car.sample, track.tunnel.start, track.tunnel.end)) return true;
+  return false;
+}
+
+/** Scatter the theme's decorations off the road, clear of the HUD panels. */
+function scatterDecor(track, rng, theme) {
+  const kinds = theme.decor;
+  let tries = 0;
+  while (track.decor.length < 90 && tries < 3000) {
+    tries++;
+    const x = 100 + rng() * 1080;
+    const y = 100 + rng() * 560;
+    if (KEEP_CLEAR.some((r) => x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h)) continue;
+    const s = nearestSample(track, x, y, 0);
+    const p = track.points[s];
+    if (Math.hypot(p.x - x, p.y - y) < track.halfWidth + 10) continue;
+    // Keep off the lava pools and the tunnel approach.
+    if (track.lava.some((pool) => Math.hypot(pool.x - x, pool.y - y) < pool.r + 14)) continue;
+    track.decor.push({ kind: kinds[Math.floor(rng() * kinds.length)], x, y, s: 0.4 + rng() * 1.4, rot: rng() * Math.PI * 2 });
+  }
+}
+
+/** Spectators in small groups beside the road at four spots. */
+function scatterCrowd(track, rng) {
+  const fracs = [0.02, 0.25, 0.5, 0.75];
+  for (const frac of fracs) {
+    const s = Math.floor(frac * track.count);
+    const p = roadPoint(track, s);
+    const side = rng() > 0.5 ? 1 : -1;
+    const nx = -Math.sin(p.heading);
+    const ny = Math.cos(p.heading);
+    const group = [];
+    const n = 5 + Math.floor(rng() * 4);
+    for (let k = 0; k < n; k++) {
+      group.push({
+        x: p.x + nx * side * (track.halfWidth + 26) + (rng() - 0.5) * 44,
+        y: p.y + ny * side * (track.halfWidth + 26) + (rng() - 0.5) * 18,
+        phase: rng() * Math.PI * 2,
+        color: ['#ff5a3c', '#ffd60a', '#5ac8fa', '#7ee081', '#b388ff'][Math.floor(rng() * 5)],
+      });
+    }
+    track.crowd.push(group);
+  }
 }

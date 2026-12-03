@@ -1,148 +1,139 @@
-// DUSTLINE GP — input.
+// DUSTLINE GP v2 — input.
 //
 // One job: turn keys and fingers into named actions. Gameplay never reads
-// a key directly: it reads steer/gas/brake/nitro (held) and the edge
-// actions confirm/pause/restart/mute/select. Touch routes through the
-// same actions, so a finger and a keyboard are indistinguishable downstream.
+// a key directly: it reads steer/gas/brake/nitro/drift (held) and the edge
+// actions confirm/pause/restart/mute/up/down/left/right. Touch routes
+// through the same buttons the renderer draws, so what you see is what
+// you press. Portrait buttons are >= 120 canvas px (about 65 CSS px on a
+// 390px-wide phone), landscape buttons keep the v1 layout.
 
-// Edge actions, consumed by takeActions().
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_RESTART = 4;
-export const ACTION_MUTE = 8;
-export const ACTION_LEFT = 16;
-export const ACTION_RIGHT = 32;
+export const ACTION_CONFIRM = 1 << 0;
+export const ACTION_PAUSE = 1 << 1;
+export const ACTION_RESTART = 1 << 2;
+export const ACTION_MUTE = 1 << 3;
+export const ACTION_UP = 1 << 4;
+export const ACTION_DOWN = 1 << 5;
+export const ACTION_LEFT = 1 << 6;
+export const ACTION_RIGHT = 1 << 7;
 
-const KEY_GAS = new Set(['ArrowUp', 'KeyW']);
-const KEY_BRAKE = new Set(['ArrowDown', 'KeyS']);
-const KEY_LEFT = new Set(['ArrowLeft', 'KeyA']);
-const KEY_RIGHT = new Set(['ArrowRight', 'KeyD']);
+const keys = new Set();
+let edgeBits = 0;
+let canvasEl = null;
+let portraitMode = false;
+// Buttons currently held by touch (ids), for the renderer highlight.
+export const touchPressed = new Set();
+// Active touch pointers: pointerId -> button id (or null for a tap).
+const activePointers = new Map();
 
-/**
- * Touch buttons live in canvas space (1280x720) and are drawn by the
- * renderer from this same table, so hit and picture can never drift apart.
- */
-export const TOUCH_BUTTONS = [
-  { id: 'left', x: 36, y: 566, w: 104, h: 118, label: '◀' },
-  { id: 'right', x: 152, y: 566, w: 104, h: 118, label: '▶' },
-  { id: 'brake', x: 1024, y: 566, w: 104, h: 118, label: 'BRK' },
-  { id: 'gas', x: 1140, y: 566, w: 104, h: 118, label: 'GAS' },
-  { id: 'nitro', x: 1082, y: 452, w: 104, h: 96, label: 'N₂O' },
+// Landscape layout (canvas 1280x720): steer left/right, brake, gas on the
+// bottom row, nitro above gas. Kept from v1.
+const BUTTONS_LANDSCAPE = [
+  { id: 'left', label: '◀', x: 24, y: 566, w: 104, h: 118 },
+  { id: 'right', label: '▶', x: 140, y: 566, w: 104, h: 118 },
+  { id: 'brake', label: 'BRAKE', x: 1064, y: 566, w: 104, h: 118 },
+  { id: 'gas', label: 'GAS', x: 1180, y: 566, w: 104, h: 118 },
+  { id: 'nitro', label: 'NITRO', x: 1082, y: 452, w: 104, h: 96 },
+  { id: 'drift', label: 'DRIFT', x: 940, y: 566, w: 104, h: 118 },
 ];
 
-export function createInput(canvas) {
-  const keys = new Set();
-  const touches = new Map(); // pointerId -> button id
-  let edges = 0;
-  let usedTouch = false;
+// Portrait layout (canvas 720x1280): big buttons, steer bottom-left,
+// gas/brake bottom-right, nitro + drift above them.
+const BUTTONS_PORTRAIT = [
+  { id: 'left', label: '◀', x: 16, y: 1080, w: 150, h: 150 },
+  { id: 'right', label: '▶', x: 182, y: 1080, w: 150, h: 150 },
+  { id: 'gas', label: 'GAS', x: 556, y: 1080, w: 148, h: 150 },
+  { id: 'brake', label: 'BRAKE', x: 392, y: 1080, w: 148, h: 150 },
+  { id: 'nitro', label: 'NITRO', x: 556, y: 912, w: 148, h: 148 },
+  { id: 'drift', label: 'DRIFT', x: 392, y: 912, w: 148, h: 148 },
+];
 
-  function pressEdge(bit) {
-    edges |= bit;
+/** The touch button layout for the current orientation. */
+export function touchButtons(portrait) {
+  return portrait ? BUTTONS_PORTRAIT : BUTTONS_LANDSCAPE;
+}
+
+export function setPortrait(p) {
+  portraitMode = p;
+}
+
+function buttonAt(x, y) {
+  const buttons = touchButtons(portraitMode);
+  for (const b of buttons) {
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b;
   }
+  return null;
+}
 
-  function onKeyDown(e) {
+/** Bind keyboard + pointer listeners to the canvas. */
+export function bind(canvas) {
+  canvasEl = canvas;
+  window.addEventListener('keydown', (e) => {
     if (e.repeat) return;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-      e.preventDefault();
-    }
     keys.add(e.code);
-    if (e.code === 'Space' || e.code === 'Enter') pressEdge(ACTION_CONFIRM);
-    else if (e.code === 'KeyP' || e.code === 'Escape') pressEdge(ACTION_PAUSE);
-    else if (e.code === 'KeyR') pressEdge(ACTION_RESTART);
-    else if (e.code === 'KeyM') pressEdge(ACTION_MUTE);
-    else if (e.code === 'ArrowLeft' || e.code === 'KeyA') pressEdge(ACTION_LEFT);
-    else if (e.code === 'ArrowRight' || e.code === 'KeyD') pressEdge(ACTION_RIGHT);
-  }
+    if (e.code === 'Space' || e.code === 'Enter') edgeBits |= ACTION_CONFIRM;
+    if (e.code === 'KeyP' || e.code === 'Escape') edgeBits |= ACTION_PAUSE;
+    if (e.code === 'KeyR') edgeBits |= ACTION_RESTART;
+    if (e.code === 'KeyM') edgeBits |= ACTION_MUTE;
+    if (e.code === 'ArrowUp' || e.code === 'KeyW') edgeBits |= ACTION_UP;
+    if (e.code === 'ArrowDown' || e.code === 'KeyS') edgeBits |= ACTION_DOWN;
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA') edgeBits |= ACTION_LEFT;
+    if (e.code === 'ArrowRight' || e.code === 'KeyD') edgeBits |= ACTION_RIGHT;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.code));
+  window.addEventListener('blur', () => keys.clear());
 
-  function onKeyUp(e) {
-    keys.delete(e.code);
-  }
-
-  function toCanvas(e) {
+  canvas.addEventListener('pointerdown', (e) => {
     const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((e.clientX - rect.left) / rect.width) * 1280,
-      y: ((e.clientY - rect.top) / rect.height) * 720,
-    };
-  }
-
-  function buttonAt(x, y) {
-    return TOUCH_BUTTONS.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
-  }
-
-  function onPointerDown(e) {
-    usedTouch = true;
-    const p = toCanvas(e);
-    const b = buttonAt(p.x, p.y);
+    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
+    const b = buttonAt(x, y);
     if (b) {
-      touches.set(e.pointerId, b.id);
-      e.preventDefault();
+      activePointers.set(e.pointerId, b.id);
+      touchPressed.add(b.id);
     } else {
-      // A tap anywhere else is a confirm (start the race, dismiss a panel).
-      pressEdge(ACTION_CONFIRM);
+      // A tap elsewhere is a confirm (menu select, race start).
+      activePointers.set(e.pointerId, null);
+      edgeBits |= ACTION_CONFIRM;
     }
-  }
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    const id = activePointers.get(e.pointerId);
+    if (id) touchPressed.delete(id);
+    activePointers.delete(e.pointerId);
+  });
+  canvas.addEventListener('pointercancel', (e) => {
+    const id = activePointers.get(e.pointerId);
+    if (id) touchPressed.delete(id);
+    activePointers.delete(e.pointerId);
+  });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+}
 
-  function onPointerUp(e) {
-    touches.delete(e.pointerId);
-  }
-
-  function onPointerCancel(e) {
-    touches.delete(e.pointerId);
-  }
-
-  function onBlur() {
-    keys.clear();
-    touches.clear();
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  window.addEventListener('blur', onBlur);
-  canvas.addEventListener('pointerdown', onPointerDown);
-  canvas.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('pointercancel', onPointerCancel);
-  canvas.addEventListener('pointerleave', onPointerUp);
-
-  function held(id) {
-    for (const v of touches.values()) if (v === id) return true;
-    return false;
-  }
-
+/** The held driving input for this frame. */
+export function axis() {
+  const left = keys.has('ArrowLeft') || keys.has('KeyA') || touchPressed.has('left');
+  const right = keys.has('ArrowRight') || keys.has('KeyD') || touchPressed.has('right');
+  const up = keys.has('ArrowUp') || keys.has('KeyW') || touchPressed.has('gas');
+  const down = keys.has('ArrowDown') || keys.has('KeyS') || touchPressed.has('brake');
   return {
-    /** Edge actions since the last call; reading consumes them. */
-    takeActions() {
-      const out = edges;
-      edges = 0;
-      return out;
-    },
-
-    /** Continuous driving state, from keys or touch, whichever is live. */
-    axis() {
-      let steer = 0;
-      if (keys.has('ArrowLeft') || keys.has('KeyA') || held('left')) steer -= 1;
-      if (keys.has('ArrowRight') || keys.has('KeyD') || held('right')) steer += 1;
-      const gas = keys.has('ArrowUp') || keys.has('KeyW') || held('gas') ? 1 : 0;
-      const brake = keys.has('ArrowDown') || keys.has('KeyS') || held('brake') ? 1 : 0;
-      const nitro = keys.has('Space') || held('nitro');
-      return { steer, throttle: gas, brake, nitro };
-    },
-
-    /** True once a finger has touched the game: show the touch buttons. */
-    get touchUsed() {
-      return usedTouch;
-    },
-
-    /** Which touch buttons are held right now (for drawing them pressed). */
-    touchHeld() {
-      const out = new Set();
-      for (const v of touches.values()) out.add(v);
-      return out;
-    },
-
-    /** Is this key currently down (for menus that read raw arrows)? */
-    keyDown(code) {
-      return keys.has(code);
-    },
+    steer: (right ? 1 : 0) - (left ? 1 : 0),
+    throttle: up ? 1 : 0,
+    brake: down ? 1 : 0,
+    nitro: keys.has('Space') || touchPressed.has('nitro'),
+    drift: keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyF') || touchPressed.has('drift'),
   };
+}
+
+/** Edge-triggered actions since the last call (cleared on read). */
+export function readEdges() {
+  const bits = edgeBits;
+  edgeBits = 0;
+  return bits;
+}
+
+/** True when any touch button is currently held (shows the touch UI). */
+export function anyTouch() {
+  return touchPressed.size > 0;
 }

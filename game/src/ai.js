@@ -1,98 +1,120 @@
-// DUSTLINE GP — the rival drivers.
+// DUSTLINE GP v2 — the rival drivers.
 //
 // One job: turn a racing line into pedal and wheel. Perceive (the bend
-// ahead, the gap to the player) → decide (a target speed) → steer (a
-// lookahead point). No raycasts, no pathfinding: the centreline IS the
-// path, and each driver holds their own lateral offset on it, so the
-// field spreads out instead of queuing nose-to-tail.
+// ahead, the gap to the player, the oil slicks ahead) → decide (a target
+// speed, whether to drift or boost) → steer (a lookahead point). No
+// raycasts, no pathfinding: the centreline IS the racing line, and each
+// driver holds a lateral offset from it. On Hard the rivals drift through
+// corners and spend their nitro on the straights, like a real driver.
 
-import { TRACK } from './config.js';
+import { PHYSICS } from './config.js';
+import { lateralOffset, roadPoint } from './track.js';
 
-const TAU = Math.PI * 2;
-
-/** A driver's persistent state: skill, lane, and their current mistake. */
+/** A rival driver: skill (0..1), a lateral offset, a mistake timer. */
 export function createDriver(rng, skill, lateral) {
   return {
-    rng,
-    skill, // 0..1: fraction of the car's top speed they dare to use
-    lateral, // px off the centreline they prefer
-    errT: 0, // seconds until their next small mistake
-    errSteer: 0, // the mistake's steering offset
-    errLeft: 0, // seconds the mistake lasts
-    stuckT: 0, // seconds spent barely moving
-    reverseT: 0, // seconds left of a stuck-recovery reverse
+    skill, lateral,
+    wobble: 0, wobbleTimer: 0.6 + rng() * 0.9,
+    reverseTimer: 0, stuckTimer: 0,
+    driftTimer: 0,
   };
 }
 
-function angleDiff(a, b) {
-  let d = b - a;
-  while (d > Math.PI) d -= TAU;
-  while (d < -Math.PI) d += TAU;
-  return d;
+/**
+ * Drive one AI car for a step. Returns the input { steer, throttle, brake,
+ * nitro, drift } for stepCar. `opts` is { difficulty, showboat }.
+ */
+export function driveAI(driver, car, track, playerProgress, dt, opts) {
+  const diff = opts.difficulty;
+  const n = track.count;
+  const pxPerSample = track.length / n;
+  // Look ahead further the faster we go.
+  const lookPx = 70 + Math.min(130, Math.abs(car.speed) * 0.45);
+  const lookSamples = Math.max(8, Math.round(lookPx / pxPerSample));
+  const ahead = Math.round(car.sample) + lookSamples;
+  const p = roadPoint(track, ahead);
+  // Target: the centreline plus our lateral offset, plus a wobble (mistakes).
+  driver.wobbleTimer -= dt;
+  if (driver.wobbleTimer <= 0) {
+    driver.wobble = (Math.random() - 0.5) * 16;
+    driver.wobbleTimer = 0.6 + Math.random() * 0.9;
+  }
+  let lateral = driver.lateral + driver.wobble;
+  // Oil avoidance: slide away from a slick that is on our line ahead.
+  for (const slick of track.oilSlicks) {
+    const dS = (slick.sample - car.sample + n * 2) % n;
+    if (dS > 0 && dS < lookSamples + 12) {
+      const q = roadPoint(track, slick.sample);
+      const dx = q.x - car.x;
+      const dy = q.y - car.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 150) lateral += (car.lateral > 0 ? -1 : 1) * 34;
+    }
+  }
+  const nx = -Math.sin(p.heading);
+  const ny = Math.cos(p.heading);
+  const tx = p.x + nx * lateral;
+  const ty = p.y + ny * lateral;
+  const dx = tx - car.x;
+  const dy = ty - car.y;
+  const targetHeading = Math.atan2(dy, dx);
+  let steer = targetHeading - car.heading;
+  while (steer > Math.PI) steer -= 2 * Math.PI;
+  while (steer < -Math.PI) steer += 2 * Math.PI;
+  steer = Math.max(-1, Math.min(1, steer * 1.8));
+
+  // Target speed from the bend ahead, capped by skill.
+  const bend = track.bend[Math.round(car.sample) % n];
+  let target = Math.max(170, 580 - bend * 820);
+  target = Math.min(target, car.topSpeed * (0.9 + driver.skill * 0.1));
+  // Rubber-banding: a little slower when far ahead, a little faster when
+  // far behind. Thin on Easy, stronger on Hard.
+  const gap = playerProgress - car.progress;
+  if (gap > 380) target *= 1 - diff.rubber;
+  if (gap < -380) target *= 1 + diff.rubber;
+  if (opts.showboat) target *= 0.9;
+
+  // Drift: on Hard/Normal, force the tail out on real corners only.
+  let drift = false;
+  const canDrift = driver.skill > 0.88 && bend > 0.35 && bend < 0.7 && car.speed > 220;
+  if (canDrift) {
+    steer = Math.max(-1, Math.min(1, steer * 1.45));
+    drift = true;
+    driver.driftTimer = 0.4;
+  } else if (driver.driftTimer > 0) {
+    driver.driftTimer -= dt;
+    drift = true;
+  }
+
+  // Nitro: on a straight, when the bar is full enough — sooner when behind.
+  let nitro = false;
+  if (car.nitro > diff.aiNitro && bend < 0.28 && car.speed > 200) nitro = true;
+  if (car.nitro > 80 && gap < -200 && bend < 0.4) nitro = true;
+
+  const input = { steer, throttle: 1, brake: 0, nitro, drift };
+  if (car.speed > target) {
+    input.throttle = 0.25;
+    if (car.speed > target + 60) input.brake = 0.6;
+  }
+  // Stuck guard: reversing out of a wedge.
+  if (driver.reverseTimer > 0) {
+    driver.reverseTimer -= dt;
+    return { steer: -steer, throttle: 0, brake: 0.7, nitro: false, drift: false };
+  }
+  if (Math.abs(car.speed) < 22) {
+    driver.stuckTimer += dt;
+    if (driver.stuckTimer > 2) {
+      driver.stuckTimer = 0;
+      driver.reverseTimer = 0.8;
+    }
+  } else {
+    driver.stuckTimer = 0;
+  }
+  return input;
 }
 
-/**
- * Drive `car` one step. `playerProgress` is the player's progress in
- * samples (for the rubber band). `showboat` makes the driver drift the
- * sweepers on purpose — used by the screenshot autopilot, never in a race.
- * Returns { throttle, brake, steer, nitro }.
- */
-export function driveAI(driver, car, track, playerProgress, dt, showboat = false) {
-  const pts = track.points;
-  const n = track.count;
-  const spacing = track.length / n;
-  const speed = Math.abs(car.speed);
-
-  // --- steer: aim at a lookahead point on their own lane ----------------
-  const lookPx = Math.min(170, Math.max(55, speed * 0.42));
-  const lookSamples = Math.max(4, Math.round(lookPx / spacing));
-  const targetIdx = (car.sample + lookSamples) % n;
-  const tp = pts[targetIdx];
-  const tx = tp.x + tp.nx * driver.lateral;
-  const ty = tp.y + tp.ny * driver.lateral;
-  let steer = Math.max(-1, Math.min(1, angleDiff(car.heading, Math.atan2(ty - car.y, tx - car.x)) * 2.2));
-
-  // --- small mistakes: a wobble every second or so ----------------------
-  driver.errT -= dt;
-  if (driver.errT <= 0) {
-    driver.errT = 0.6 + driver.rng() * 0.9;
-    driver.errLeft = 0.25 + driver.rng() * 0.3;
-    driver.errSteer = (driver.rng() * 2 - 1) * 0.28;
-  }
-  if (driver.errLeft > 0) {
-    driver.errLeft -= dt;
-    steer = Math.max(-1, Math.min(1, steer + driver.errSteer));
-  }
-  if (showboat) steer = Math.max(-1, Math.min(1, steer * 1.45));
-
-  // --- target speed: slow for the bend ahead, fast on the straights -----
-  const bend = pts[car.sample].bend;
-  let targetSpeed = Math.max(185, 640 - bend * 980);
-  targetSpeed = Math.min(targetSpeed, car.def.topSpeed * driver.skill);
-  // Rubber band, capped so it never feels like cheating.
-  const gapPx = (car.progress - playerProgress) * spacing;
-  if (gapPx > 380) targetSpeed *= 0.96;
-  else if (gapPx < -380) targetSpeed *= 1.05;
-
-  let throttle = 0;
-  let brake = 0;
-  if (speed < targetSpeed) throttle = 1;
-  else if (speed > targetSpeed + 45) brake = 1;
-
-  // --- nitro on a straight, with something in the tank ------------------
-  const nitro = car.nitro > 55 && bend < 0.28 && speed > 200;
-
-  // --- stuck guard: reverse out, then carry on --------------------------
-  if (speed < 22) driver.stuckT += dt;
-  else driver.stuckT = 0;
-  if (driver.stuckT > 2) {
-    driver.reverseT = 0.8;
-    driver.stuckT = 0;
-  }
-  if (driver.reverseT > 0) {
-    driver.reverseT -= dt;
-    return { throttle: 0, brake: 1, steer: -steer, nitro: false };
-  }
-
-  return { throttle, brake, steer, nitro };
+/** The demo autopilot's driver: fast, showboats (drifts, uses nitro). Create
+ * it ONCE per car and keep it — driveAI mutates its timers. */
+export function createDemoDriver() {
+  return { skill: 0.97, lateral: 0, wobble: 0, wobbleTimer: 1, reverseTimer: 0, stuckTimer: 0, driftTimer: 0 };
 }

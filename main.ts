@@ -1,13 +1,15 @@
-// DUSTLINE GP — the entrypoint for make.fun's best racing game bounty.
+// DUSTLINE GP v2 — the entrypoint for make.fun's best racing game bounty.
 //
-// DUSTLINE GP is a top-down canyon racer: a figure-8 circuit with a bridge
-// crossover, three laps, eight drivers, drift-charged nitro. The game is
-// this repository's game/ folder — plain static files a desktop browser
-// loads offline (game/index.html and its ES modules, no library, no
-// network request) — and this program hands it in: it copies game/ and
-// screenshots/ from beside this file to /output and writes
-// /output/dossier.json, the summary the judge reads, with the vendored
-// make.fun library.
+// DUSTLINE GP is a top-down racer: three tracks (Canyon 8, Neon Night City,
+// Lava Volcano), three modes (Quick Race, Championship, Time Trial), three
+// difficulties, eight drivers, drift-charged nitro with combos and
+// overdrive, power-ups, oil slicks, lava pools, dynamic weather and a
+// reacting crowd. The game is this repository's game/ folder — plain
+// static files a desktop browser loads offline (game/index.html and its ES
+// modules, no library, no network request) — and this program hands it in:
+// it copies game/ and screenshots/ from beside this file to /output and
+// writes /output/dossier.json, the summary the judge reads, with the
+// vendored make.fun library.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:

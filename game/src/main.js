@@ -1,135 +1,234 @@
-// DUSTLINE GP — boot and the one loop.
+// DUSTLINE GP v2 — boot and the one loop.
 //
 // Input is read every frame, the race advances in fixed 1/60 s steps
 // (several in a slow frame, none in a fast one), and the renderer paints
-// what is there. The game moves between five screens: title, countdown,
-// play, paused and results.
+// what is there. The game moves between six screens: title, countdown,
+// play, paused, results, champ (the championship podium). The canvas is
+// a 16:9 letterbox in landscape and a full-width 720x1280 follow-camera
+// view in portrait — a phone never squishes the race into a thin strip.
 //
-// ?seed=N fixes the track decorations and the AI mistakes.
-// ?shot=start|play|end|select (with &seed=N) stages that scene instead of
-// running the loop, paints it twice and sets window.__shotReady.
-// ?debug=1 draws the diagnostics overlay.
-// ?demo=1 lets an AI drive the player's car (attract mode / playtest).
-import { STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createRace } from './race.js';
-import { createInput } from './input.js';
+// URL params: ?seed=1 ?shot=start|play|end|select ?track=0|1|2
+// ?mode=quick|championship|timetrial ?diff=easy|normal|hard ?car=0|1|2
+// ?debug=1 ?demo=1 (the player car is AI-driven, for playtests).
+
+import { STEP, VIEW } from './config.js';
+import {
+  SND_BEEP, SND_FANFARE, SND_LAP, SND_OIL, SND_PICKUP, SND_THUD,
+  beginPlay, clearEvents, createRace, drive, getView, menuAdjust, menuConfirm,
+  menuMove, nextChampionshipRound, pauseConfirm, pauseMove,
+} from './race.js';
 import { createRenderer } from './render.js';
+import {
+  ACTION_CONFIRM, ACTION_DOWN, ACTION_LEFT, ACTION_MUTE, ACTION_PAUSE,
+  ACTION_RESTART, ACTION_RIGHT, ACTION_UP, anyTouch, axis, bind, readEdges,
+  setPortrait as setInputPortrait,
+} from './input.js';
+import { createAudio } from './audio.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-const debug = params.get('debug') === '1';
-const demo = params.get('demo') === '1';
-
+const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const input = createInput(canvas);
-const api = createRace(seed, 1, { autopilot: demo });
-const renderer = createRenderer(canvas, api.race.track, createRandom(seed ^ 0x9e3779b9));
+const statusEl = document.getElementById('status');
+const renderer = createRenderer(canvas);
+const audio = createAudio();
 
-// Letterbox: the 1280x720 canvas keeps its shape on any screen (a phone
-// gets dark bars, never a squished race). Pointer mapping reads the rect,
-// so touch buttons stay under the finger.
+const seed = parseInt(params.get('seed') || '1', 10) || 1;
+const race = createRace(
+  seed,
+  parseInt(params.get('car') || '1', 10) || 0,
+  {
+    autopilot: params.get('demo') === '1' || params.get('shot') !== null,
+    trackIndex: parseInt(params.get('track') || '0', 10) || 0,
+    mode: params.get('mode') || 'quick',
+    difficulty: params.get('diff') || 'normal',
+  },
+);
+race.debug = params.get('debug') === '1';
+race.menu.track = race.trackIndex;
+race.menu.mode = ['quick', 'championship', 'timetrial'].indexOf(params.get('mode') || 'quick');
+if (race.menu.mode < 0) race.menu.mode = 0;
+race.menu.diff = ['easy', 'normal', 'hard'].indexOf(params.get('diff') || 'normal');
+if (race.menu.diff < 0) race.menu.diff = 1;
+
+bind(canvas);
+
+// ---- sizing: landscape letterbox, portrait full-width ----
+let portrait = false;
 function fitCanvas() {
-  const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
-  const w = Math.floor(1280 * scale);
-  const h = Math.floor(720 * scale);
-  canvas.style.width = `${w}px`;
-  canvas.style.height = `${h}px`;
-  canvas.style.left = `${Math.floor((window.innerWidth - w) / 2)}px`;
-  canvas.style.top = `${Math.floor((window.innerHeight - h) / 2)}px`;
+  portrait = window.innerHeight > window.innerWidth;
+  race.portrait = portrait;
+  setInputPortrait(portrait);
+  renderer.resize(portrait);
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  if (portrait) {
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${(w * 1280) / 720}px`;
+    canvas.style.left = '0px';
+    canvas.style.top = `${Math.max(0, (h - (w * 1280) / 720) / 2)}px`;
+  } else {
+    const scale = Math.min(w / VIEW.width, h / VIEW.height);
+    const cw = Math.floor(VIEW.width * scale);
+    const ch = Math.floor(VIEW.height * scale);
+    canvas.style.width = `${cw}px`;
+    canvas.style.height = `${ch}px`;
+    canvas.style.left = `${Math.floor((w - cw) / 2)}px`;
+    canvas.style.top = `${Math.floor((h - ch) / 2)}px`;
+  }
 }
 window.addEventListener('resize', fitCanvas);
 fitCanvas();
 
-// Debug builds expose the race for scripted playtests (?debug=1 only).
-if (debug) window.__dustline = api;
-
-function announce(message) {
-  status.textContent = message;
+// ---- screen changes (audio follows the screen) ----
+let lastScreen = race.screen;
+function onScreenChange(screen) {
+  if (screen === 'play') {
+    audio.setMusic(race.track.theme);
+    audio.startEngine();
+    audio.startSkid();
+    audio.startMusic();
+  } else {
+    audio.stopEngine();
+    audio.stopSkid();
+    audio.stopMusic();
+  }
+  if (screen === 'title') audio.setMusic(race.track.theme);
 }
 
-function runShot(name) {
-  const scene = stageShot(name, api);
-  let painted = 0;
-  function paint() {
-    const view = api.getView(input, null);
-    view.screen = scene.screen;
-    renderer.draw(view);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function setScreenFromRace() {
+  if (race.screen !== lastScreen) {
+    if (lastScreen === 'countdown' && race.screen === 'play') audio.go();
+    lastScreen = race.screen;
+    onScreenChange(race.screen);
   }
-  requestAnimationFrame(paint);
 }
 
-function runGame() {
-  let accumulator = 0;
-  let last = performance.now();
-  let fps = 60;
-  let stepMs = 0;
-  let drawMs = 0;
-
-  announce('DUSTLINE GP. Arrow keys or WASD to drive, Space for nitro. Press Space or tap to start.');
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const frameDt = Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    fps += ((1 / Math.max(frameDt, 0.001)) - fps) * 0.05;
-
-    const t0 = performance.now();
-    accumulator += frameDt;
-    let steps = 0;
-    while (accumulator >= STEP && steps < 5) {
-      api.step(input, STEP);
-      accumulator -= STEP;
-      steps += 1;
-    }
-    if (steps === 5) accumulator = 0;
-    const t1 = performance.now();
-    stepMs = stepMs * 0.9 + (t1 - t0) * 0.1;
-
-    const debugInfo = debug
-      ? {
-          fps: Math.round(fps),
-          stepMs: stepMs.toFixed(2),
-          drawMs: drawMs.toFixed(2),
-          lap: api.race.cars[api.race.playerIndex].lap,
-          sample: api.race.cars[api.race.playerIndex].sample,
-          progress: api.race.cars[api.race.playerIndex].progress,
-          speed: Math.round(Math.abs(api.race.cars[api.race.playerIndex].speed)),
-          slip: Math.round(api.race.cars[api.race.playerIndex].slip),
-          drifting: api.race.cars[api.race.playerIndex].drifting,
-          aiGaps: api.race.order
-            .slice(0, 3)
-            .map((e) => `${e.car.name}:${e.gap.toFixed(1)}`)
-            .join(' '),
-          position: api.race.order.findIndex((e) => e.car === api.race.cars[api.race.playerIndex]) + 1,
-          cars: api.race.cars.length,
-        }
-      : null;
-    const view = api.getView(input, debugInfo);
-    renderer.draw(view);
-    drawMs = drawMs * 0.9 + (performance.now() - t1) * 0.1;
+// ---- input dispatch, by screen ----
+function dispatchEdges(bits) {
+  if (bits & ACTION_MUTE) {
+    race.muted = !race.muted;
+    audio.setMuted(race.muted);
   }
-
-  // Leaving the tab pauses a running game rather than letting rivals race on.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      const apiRace = api.race;
-      if (apiRace.screen === 'play') apiRace.screen = 'paused';
+  const screen = race.screen;
+  if (screen === 'title') {
+    if (bits & ACTION_UP) menuMove(race, -1);
+    if (bits & ACTION_DOWN) menuMove(race, 1);
+    if (bits & ACTION_LEFT) menuAdjust(race, -1);
+    if (bits & ACTION_RIGHT) menuAdjust(race, 1);
+    if (bits & ACTION_CONFIRM) menuConfirm(race);
+  } else if (screen === 'countdown') {
+    if (bits & ACTION_PAUSE) {
+      race.screen = 'paused';
+      race.pauseMenu.index = 0;
     }
-  });
+  } else if (screen === 'play') {
+    if (bits & ACTION_PAUSE) {
+      race.screen = 'paused';
+      race.pauseMenu.index = 0;
+    }
+    if (bits & ACTION_RESTART) beginPlay(race);
+  } else if (screen === 'paused') {
+    if (bits & ACTION_UP) pauseMove(race, -1);
+    if (bits & ACTION_DOWN) pauseMove(race, 1);
+    if (bits & ACTION_CONFIRM) pauseConfirm(race);
+    if (bits & ACTION_PAUSE) race.screen = 'play';
+  } else if (screen === 'results') {
+    if (bits & ACTION_CONFIRM) {
+      if (race.results && race.results.champ && !race.results.champ.complete) {
+        nextChampionshipRound(race);
+      } else {
+        beginPlay(race);
+      }
+    }
+    if (bits & ACTION_RESTART) {
+      race.screen = 'title';
+    }
+  } else if (screen === 'champ') {
+    if (bits & ACTION_CONFIRM) race.screen = 'title';
+  }
+}
 
+function playSounds(events) {
+  if (events & SND_BEEP) audio.beep();
+  if (events & SND_THUD) audio.thud();
+  if (events & SND_OIL) audio.oil();
+  if (events & SND_PICKUP) audio.pickup();
+  if (events & SND_LAP) audio.lap();
+  if (events & SND_FANFARE) audio.fanfare();
+}
+
+// ---- the loop ----
+let last = performance.now();
+let acc = 0;
+let frames = 0;
+let fpsTime = performance.now();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dtMs = now - last;
+  last = now;
+  acc += Math.min(100, dtMs) / 1000;
+  // Touch: once a finger is used, the touch UI stays visible.
+  if (anyTouch()) race.touchVisible = true;
+  dispatchEdges(readEdges());
+  const stepStart = performance.now();
+  let steps = 0;
+  while (acc >= STEP && steps < 5) {
+    if (race.screen === 'play' || race.screen === 'countdown') {
+      drive(race, axis(), STEP);
+    }
+    acc -= STEP;
+    steps += 1;
+  }
+  if (steps === 5) acc = 0;
+  const stepMs = performance.now() - stepStart;
+  setScreenFromRace();
+  // Engine + skid follow the player while racing.
+  if (race.screen === 'play') {
+    const player = race.cars[race.playerIndex];
+    const speedNorm = Math.min(1, Math.abs(player.speed) / player.topSpeed);
+    audio.updateEngine(speedNorm, player.drifting, axis().nitro);
+    audio.updateSkid(player.drifting);
+  }
+  playSounds(getView(race).events);
+  clearEvents(race);
+  const view = getView(race);
+  const drawStart = performance.now();
+  renderer.draw(view);
+  const drawMs = performance.now() - drawStart;
+  race.stepMs = race.stepMs * 0.9 + stepMs * 0.1;
+  race.drawMs = race.drawMs * 0.9 + drawMs * 0.1;
+  frames += 1;
+  if (now - fpsTime >= 1000) {
+    race.fps = Math.round((frames * 1000) / (now - fpsTime));
+    frames = 0;
+    fpsTime = now;
+  }
+  if (statusEl) {
+    const player = race.cars[race.playerIndex];
+    const pos = view.order.findIndex((e) => e.car === player) + 1;
+    statusEl.textContent = `DUSTLINE GP: ${race.track.name}, lap ${Math.min(player.lap, race.laps)} of ${race.laps}, position ${pos} of ${race.cars.length}.`;
+  }
+}
+
+// Auto-pause when the tab hides.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && race.screen === 'play') {
+    race.screen = 'paused';
+    race.pauseMenu.index = 0;
+  }
+});
+
+// ---- shots ----
+const shot = params.get('shot');
+if (shot) {
+  stageShot(shot, race);
+  // Paint twice (the second pass settles the static layers), then signal.
+  renderer.draw(getView(race));
+  renderer.draw(getView(race));
+  window.__shotReady = true;
+} else {
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+window.__dustline = { race, getView, renderer, audio, version: 2 };
