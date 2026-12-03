@@ -256,18 +256,12 @@ function paintOverlay(track) {
   const c = makeLayer();
   const g = c.getContext('2d');
   for (const deck of track.decks) {
-    const cx = deck.cx + OX;
-    const cy = deck.cy + OY;
-    // Shadow, then the slab, then the rails.
-    g.fillStyle = 'rgba(0,0,0,0.35)';
-    g.beginPath(); g.arc(cx + 6, cy + 8, deck.r, 0, Math.PI * 2); g.fill();
-    g.fillStyle = track.theme === 'lava' ? '#3a2a22' : '#6a5a4a';
-    g.beginPath(); g.arc(cx, cy, deck.r, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = '#f5f5f5'; g.lineWidth = 3;
-    g.beginPath(); g.arc(cx, cy, deck.r - 4, 0, Math.PI * 2); g.stroke();
-    // The road across the deck, following the over-pass centreline.
-    g.save();
-    g.beginPath(); g.arc(cx, cy, deck.r - 6, 0, Math.PI * 2); g.clip();
+    // The deck is a band following the over-pass run — a bridge deck, not
+    // a floating disc. The old circle read as a magnifier: a big brown
+    // disc with a short diagonal road inside it. The band is a thick
+    // stroke of the run polyline (round joins, butt caps, so the slab and
+    // the road end at the same points and the road continues seamlessly),
+    // with a white edge for the rails and a drop shadow.
     const span = (deck.end - deck.start + track.count) % track.count;
     const roadPath = () => {
       g.beginPath();
@@ -277,6 +271,27 @@ function paintOverlay(track) {
         else g.lineTo(p.x + OX, p.y + OY);
       }
     };
+    const slabW = track.halfWidth * 2 + 40;
+    g.lineJoin = 'round';
+    g.lineCap = 'butt';
+    // Shadow, offset down-right.
+    g.save();
+    g.translate(6, 10);
+    g.strokeStyle = 'rgba(0,0,0,0.35)';
+    g.lineWidth = slabW;
+    roadPath();
+    g.stroke();
+    g.restore();
+    // White edge (the rails), then the slab.
+    g.strokeStyle = '#f5f5f5';
+    g.lineWidth = slabW + 8;
+    roadPath();
+    g.stroke();
+    g.strokeStyle = track.theme === 'lava' ? '#3a2a22' : '#6a5a4a';
+    g.lineWidth = slabW;
+    roadPath();
+    g.stroke();
+    // The road across the deck, following the over-pass centreline.
     g.strokeStyle = theme.road;
     g.lineWidth = track.halfWidth * 2;
     roadPath();
@@ -286,7 +301,7 @@ function paintOverlay(track) {
     g.setLineDash([18, 22]);
     roadPath();
     g.stroke();
-    g.restore();
+    g.setLineDash([]);
   }
   if (track.tunnel) {
     // A dark roof over the road, with neon edge strips (T2).
@@ -337,6 +352,9 @@ function paintOverlay(track) {
 export function createRenderer(canvas) {
   const ctx = canvas.getContext('2d');
   const layers = {}; // track id -> { base, overlay }
+  // Name labels collected by drawCar each frame, drawn de-collided by
+  // drawLabels after all cars (see item 2 of the visual fix round).
+  const labels = [];
   let vw = VIEW.width;
   let vh = VIEW.height;
   let portrait = false;
@@ -452,6 +470,7 @@ export function createRenderer(canvas) {
     }
     g.drawImage(overlay, 0, 0);
     // Cars: ghosts (under a deck / the tunnel), then deck-level, then the rest.
+    labels.length = 0;
     const ghosts = [];
     const onDeck = [];
     const normal = [];
@@ -463,6 +482,10 @@ export function createRenderer(canvas) {
     for (const car of ghosts) drawCar(g, car, view, { ghost: true });
     for (const car of onDeck) drawCar(g, car, view, {});
     for (const car of normal) drawCar(g, car, view, {});
+    // Name labels, de-collided — only while racing. On the title /
+    // countdown grid the cars are parked bumper to bumper and the tower
+    // + minimap already name them; labels there only pile up.
+    if (view.screen === 'play') drawLabels(g, view);
     // Particles.
     for (const p of view.particles) {
       g.save();
@@ -565,19 +588,16 @@ export function createRenderer(canvas) {
       g.closePath();
       g.fill();
       g.restore();
+      // The player's label is collected for the label pass (a fixed
+      // anchor there, so rivals never cover it).
+      labels.push({ x, y, name: 'YOU', dist: 0, isPlayer: true });
     } else {
-      // A rival's name above the car when it is near the player.
+      // A rival's name is collected for the label pass (drawLabels):
+      // near the player only, never for a ghost under a deck (its label
+      // would float on the deck, not on the car).
       const d = Math.hypot(car.x - view.player.x, car.y - view.player.y);
-      if (d < 240) {
-        g.save();
-        g.font = 'bold 11px "DejaVu Sans", sans-serif';
-        g.textAlign = 'center';
-        const w = g.measureText(car.name).width + 10;
-        g.fillStyle = 'rgba(0,0,0,0.65)';
-        g.fillRect(x - w / 2, y - 36, w, 15);
-        g.fillStyle = '#ffffff';
-        g.fillText(car.name, x, y - 24);
-        g.restore();
+      if (d < 240 && !opts.ghost) {
+        labels.push({ x, y, name: car.name, dist: d, isPlayer: false });
       }
     }
     // Shield ring.
@@ -642,6 +662,74 @@ export function createRenderer(canvas) {
     g.restore();
   }
 
+  // ---- name labels, de-collided ----
+  //
+  // The old code drew each rival's name right above its car, so a bunch
+  // read as one unreadable stack (VEX / NOVA / RUE / ASH / KAI piled on
+  // each other in the cover shot). Here the nearest 5 rivals + the player
+  // are placed top-first: a label is pushed up until it clears the ones
+  // already placed (with a leader line to its car), or hidden when it
+  // would have to float too far away. Names stay in the tower + minimap.
+  function drawLabels(g, view) {
+    g.save();
+    g.font = 'bold 11px "DejaVu Sans", sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'alphabetic';
+    const placed = [];
+    const overlaps = (r) => placed.some((p) =>
+      r.x0 < p.x1 + 2 && r.x1 > p.x0 - 2 && r.y0 < p.y1 + 2 && r.y1 > p.y0 - 2);
+    // The player's label is fixed: a pill above the arrow, the anchor
+    // every rival label must clear. It is always drawn.
+    const playerLabel = labels.find((l) => l.isPlayer);
+    if (playerLabel) {
+      const w = g.measureText('YOU').width + 10;
+      const rect = {
+        x0: playerLabel.x - w / 2, x1: playerLabel.x + w / 2,
+        y0: playerLabel.y - 52, y1: playerLabel.y - 37,
+      };
+      drawLabelPill(g, 'YOU', playerLabel.x, rect);
+      placed.push(rect);
+    }
+    // Nearest 5 rivals, placed top-first so the upper labels keep their
+    // natural spot and the lower ones stack above their cars.
+    const rivals = labels
+      .filter((l) => !l.isPlayer)
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 5)
+      .sort((a, b) => a.y - b.y);
+    for (const l of rivals) {
+      const w = g.measureText(l.name).width + 10;
+      const rect = { x0: l.x - w / 2, x1: l.x + w / 2, y0: l.y - 36, y1: l.y - 21 };
+      let shifts = 0;
+      while (overlaps(rect) && shifts < 4) {
+        rect.y0 -= 17;
+        rect.y1 -= 17;
+        shifts++;
+      }
+      // Hidden when it still collides, or would float > 60px from its car.
+      if (overlaps(rect) || (l.y - 21) - rect.y1 > 60) continue;
+      drawLabelPill(g, l.name, l.x, rect);
+      // A leader line when the label had to move away from its car.
+      if (rect.y1 < l.y - 25) {
+        g.strokeStyle = 'rgba(255,255,255,0.6)';
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(l.x, rect.y1);
+        g.lineTo(l.x, l.y - 22);
+        g.stroke();
+      }
+      placed.push(rect);
+    }
+    g.restore();
+  }
+
+  function drawLabelPill(g, text, x, rect) {
+    g.fillStyle = 'rgba(0,0,0,0.65)';
+    g.fillRect(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0);
+    g.fillStyle = '#ffffff';
+    g.fillText(text, x, rect.y1 - 3);
+  }
+
   // ---- HUD ----
   function panel(g, x, y, w, h, alpha) {
     g.fillStyle = `rgba(8, 10, 18, ${alpha === undefined ? 0.72 : alpha})`;
@@ -654,29 +742,48 @@ export function createRenderer(canvas) {
   function drawHUD(g, view) {
     if (view.portrait) drawHUDPortrait(g, view);
     else drawHUDLandscape(g, view);
-    // Popup (small, under the top bar) and banner (big, centre).
+    // Popup and banner are small pills now, not full-size stroked text:
+    // the old 28px gold OIL SLICK! sat on the road under the top bar and
+    // the 52px banner filled the middle of the frame — both dominated
+    // every screenshot they landed in.
     if (view.popup) {
       g.save();
-      g.font = FONT_BIG;
+      g.font = 'bold 16px "DejaVu Sans", sans-serif';
       g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      const w = g.measureText(view.popup.text).width + 28;
+      const cx = vw / 2;
+      // Bottom centre, clear of the touch buttons (landscape: the bottom
+      // row is at the corners; portrait: buttons start at y=912).
+      const cy = view.portrait ? vh - 420 : vh - 92;
+      g.fillStyle = 'rgba(8, 10, 18, 0.85)';
+      g.beginPath();
+      g.roundRect(cx - w / 2, cy - 16, w, 32, 16);
+      g.fill();
+      g.strokeStyle = 'rgba(255, 214, 10, 0.45)';
+      g.lineWidth = 1;
+      g.stroke();
       g.fillStyle = '#ffd60a';
-      g.strokeStyle = 'rgba(0,0,0,0.7)';
-      g.lineWidth = 4;
-      const y = view.portrait ? 200 : 84;
-      g.strokeText(view.popup.text, vw / 2, y);
-      g.fillText(view.popup.text, vw / 2, y);
+      g.fillText(view.popup.text, cx, cy + 1);
       g.restore();
     }
     if (view.banner) {
       g.save();
-      g.font = FONT_HUGE;
+      g.font = 'bold 26px "DejaVu Sans", sans-serif';
       g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      const w = g.measureText(view.banner.text).width + 36;
+      const cx = vw / 2;
+      const cy = view.portrait ? 700 : vh / 2 - 10;
+      g.fillStyle = 'rgba(8, 10, 18, 0.85)';
+      g.beginPath();
+      g.roundRect(cx - w / 2, cy - 22, w, 44, 22);
+      g.fill();
+      g.strokeStyle = 'rgba(255,255,255,0.35)';
+      g.lineWidth = 1;
+      g.stroke();
       g.fillStyle = '#ffffff';
-      g.strokeStyle = 'rgba(0,0,0,0.75)';
-      g.lineWidth = 8;
-      const y = view.portrait ? 620 : 330;
-      g.strokeText(view.banner.text, vw / 2, y);
-      g.fillText(view.banner.text, vw / 2, y);
+      g.fillText(view.banner.text, cx, cy + 1);
       g.restore();
     }
   }
@@ -709,15 +816,20 @@ export function createRenderer(canvas) {
     g.strokeRect(nx + 0.5, 18.5, nw - 1, 15);
     g.fillStyle = '#ffffff';
     g.fillText('NITRO', nx, 48);
+    // COMBO sits right of OVERDRIVE when that is showing: the two were
+    // drawn at fixed x and collided (OVERDRIVE!COMBO x6). Measure the
+    // OVERDRIVE text and place COMBO after it with a gap.
+    let comboX = 740;
     if (player.overdrive > 0) {
       g.fillStyle = '#ff2ea6';
       g.fillText('OVERDRIVE!', nx + 70, 48);
+      comboX = nx + 70 + g.measureText('OVERDRIVE!').width + 16;
     }
     g.fillStyle = '#ffffff';
     g.fillText(`DRIFT ${Math.round(player.driftScore)}`, 740, 26);
     if (player.driftCombo > 0) {
       g.fillStyle = '#ffd60a';
-      g.fillText(`COMBO x${player.driftCombo + 1}`, 740, 48);
+      g.fillText(`COMBO x${player.driftCombo + 1}`, comboX, 48);
     }
     if (player.shield > 0) {
       g.fillStyle = '#00e5ff';
@@ -738,10 +850,13 @@ export function createRenderer(canvas) {
       line += ` · PTS ${myPts} · R${Math.min(view.champ.round + 1, 3)}/3`;
     }
     g.fillText(line, 20, 52);
-    // Position tower.
+    // Position tower — moved up and narrowed (was 806,236,252,262): its
+    // old bottom edge sat on the lower road on Canyon and its right edge
+    // touched the right-hand road; the new box sits in the loop interior
+    // with road visible on all three sides.
     const tx = 806;
-    const ty = 236;
-    panel(g, tx, ty, 252, 262, 0.72);
+    const ty = 196;
+    panel(g, tx, ty, 232, 236, 0.72);
     g.fillStyle = '#ffd60a';
     g.font = FONT;
     g.fillText('POSITIONS', tx + 12, ty + 18);
@@ -750,7 +865,7 @@ export function createRenderer(canvas) {
       const isPlayer = entry.car === player;
       if (isPlayer) {
         g.fillStyle = 'rgba(255, 214, 10, 0.25)';
-        g.fillRect(tx + 4, y - 11, 244, 24);
+        g.fillRect(tx + 4, y - 11, 224, 24);
       }
       g.fillStyle = entry.car.color;
       g.fillRect(tx + 12, y - 7, 12, 12);
@@ -761,18 +876,28 @@ export function createRenderer(canvas) {
     });
     // Minimap.
     drawMinimap(g, view, 222, 236, 180, 150);
-    // Lap times.
+    // Lap times — never an empty box: the running lap is always shown
+    // (gold, with a ►), then the last completed laps, then the best.
+    // (The old code listed only completed laps — empty until lap 1
+    // finished — and labelled them L-2/L-1/L0 for the first three laps.)
     panel(g, 222, 398, 180, 120, 0.72);
     g.fillStyle = '#ffd60a';
     g.fillText('LAP TIMES', 234, 416);
-    g.fillStyle = '#ffffff';
-    player.lapTimes.slice(-4).forEach((t, i) => {
-      g.fillText(`L${player.lapTimes.length - 3 + i}  ${fmtTime(t)}`, 234, 440 + i * 20);
+    const lapRows = [];
+    const completed = player.lapTimes.slice(-2);
+    completed.forEach((t, i) => {
+      const lapNo = player.lapTimes.length - completed.length + 1 + i;
+      lapRows.push({ text: `L${lapNo}  ${fmtTime(t)}`, color: '#ffffff' });
     });
-    if (view.bestLap !== null) {
-      g.fillStyle = '#7ee081';
-      g.fillText(`BEST ${fmtTime(view.bestLap)}`, 234, 440 + Math.min(4, player.lapTimes.length) * 20);
-    }
+    lapRows.push({
+      text: `L${Math.min(player.lap, view.laps)}  ${fmtTime(Math.max(0, view.time - (player.lapStart || 0)))} ►`,
+      color: '#ffd60a',
+    });
+    if (view.bestLap !== null) lapRows.push({ text: `BEST ${fmtTime(view.bestLap)}`, color: '#7ee081' });
+    lapRows.slice(0, 4).forEach((row, i) => {
+      g.fillStyle = row.color;
+      g.fillText(row.text, 234, 440 + i * 20);
+    });
   }
 
   function drawHUDPortrait(g, view) {
@@ -842,18 +967,26 @@ export function createRenderer(canvas) {
       g.fillText(entry.car.name, 410, y);
       g.fillText(fmtGap(entry.gap), 560, y);
     });
-    // Lap times.
+    // Lap times — same rule as landscape: the running lap is always
+    // shown, so the panel is never an empty box.
     panel(g, 16, 470, 320, 150, 0.72);
     g.fillStyle = '#ffd60a';
     g.fillText('LAP TIMES', 28, 488);
-    g.fillStyle = '#ffffff';
-    player.lapTimes.slice(-4).forEach((t, i) => {
-      g.fillText(`L${player.lapTimes.length - 3 + i}  ${fmtTime(t)}`, 28, 512 + i * 22);
+    const lapRowsP = [];
+    const completedP = player.lapTimes.slice(-2);
+    completedP.forEach((t, i) => {
+      const lapNo = player.lapTimes.length - completedP.length + 1 + i;
+      lapRowsP.push({ text: `L${lapNo}  ${fmtTime(t)}`, color: '#ffffff' });
     });
-    if (view.bestLap !== null) {
-      g.fillStyle = '#7ee081';
-      g.fillText(`BEST ${fmtTime(view.bestLap)}`, 28, 512 + Math.min(4, player.lapTimes.length) * 22);
-    }
+    lapRowsP.push({
+      text: `L${Math.min(player.lap, view.laps)}  ${fmtTime(Math.max(0, view.time - (player.lapStart || 0)))} ►`,
+      color: '#ffd60a',
+    });
+    if (view.bestLap !== null) lapRowsP.push({ text: `BEST ${fmtTime(view.bestLap)}`, color: '#7ee081' });
+    lapRowsP.slice(0, 4).forEach((row, i) => {
+      g.fillStyle = row.color;
+      g.fillText(row.text, 28, 512 + i * 22);
+    });
   }
 
   function drawMinimap(g, view, x, y, w, h) {
@@ -1224,18 +1357,20 @@ export function createRenderer(canvas) {
       g.font = FONT_HUGE;
       g.textAlign = 'center';
       g.fillText(box.rank, box.x + 90, baseY - box.h + box.h / 2 + 18);
-      // Name + points above the car, car standing on the pedestal top
-      // (its rear touching the box — no more floating).
+      // Name + points above the car, with clear air between the text and
+      // the roof (the old pts line sat on the car's roof: its baseline
+      // was 4px above the car top). The car is bigger too (scale 2.0):
+      // the old 1.4 car looked lost on the 180px pedestal.
       g.fillStyle = '#ffffff';
       g.font = FONT_BIG;
-      g.fillText(box.s.name, box.x + 90, baseY - box.h - 72);
+      g.fillText(box.s.name, box.x + 90, baseY - box.h - 124);
       g.font = FONT;
-      g.fillText(`${box.s.points} pts`, box.x + 90, baseY - box.h - 50);
+      g.fillText(`${box.s.points} pts`, box.x + 90, baseY - box.h - 102);
       const car = view.cars.find((c) => c.name === box.s.name) || view.player;
       const fake = { ...car, x: 0, y: 0, heading: -Math.PI / 2, trail: [] };
       g.save();
-      g.translate(box.x + 90, baseY - box.h - 21);
-      g.scale(1.4, 1.4);
+      g.translate(box.x + 90, baseY - box.h - 44);
+      g.scale(2.0, 2.0);
       drawCarBody(g, fake, 0, 0, -Math.PI / 2);
       g.restore();
     });
@@ -1281,7 +1416,7 @@ export function createRenderer(canvas) {
     // (the Canyon start sits under the position tower on the "above" side).
     const panels = view.portrait
       ? [[8, 8, 704, 110], [8, 126, 704, 26], [16, 210, 320, 240], [352, 210, 352, 240], [16, 470, 320, 150]]
-      : [[8, 8, 1264, 56], [806, 236, 252, 262], [222, 236, 180, 150], [222, 398, 180, 120]];
+      : [[8, 8, 1264, 56], [806, 196, 232, 236], [222, 236, 180, 150], [222, 398, 180, 120]];
     const hitsPanel = (cx, cy) => {
       // The 3-light cluster spans (cx-59..cx+59, cy-15..cy+15), plus margin.
       const rx = cx - 69, ry = cy - 25, rw = 138, rh = 50;

@@ -13,7 +13,7 @@ import { THEMES } from './config.js';
 // is drawn over it, which is fine.)
 const KEEP_CLEAR = [
   { x: 190, y: 225, w: 300, h: 290 },
-  { x: 790, y: 225, w: 300, h: 290 },
+  { x: 800, y: 180, w: 280, h: 260 },
 ];
 const SAMPLES_PER_SEG = 48;
 
@@ -220,10 +220,49 @@ export function levelOf(track, i) {
 /** True when the car's nearest sample is under a deck or the tunnel roof. */
 export function underOverlay(track, car) {
   for (const deck of track.decks) {
-    if (Math.hypot(car.x - deck.cx, car.y - deck.cy) < deck.r) return true;
+    // The deck is a band following the over-pass run (see paintOverlay):
+    // the car is under it when it is within the band's half-width of the
+    // run polyline, and not past either end of the run (the slab has butt
+    // caps — the ghost region must match the visual slab exactly, or a
+    // car just past the bridge is dimmed on open road). The old test was
+    // a circle around the deck centre — it ghosted cars on open road
+    // beside the bridge.
+    const halfW = track.halfWidth + 20;
+    const n = track.count;
+    const span = (deck.end - deck.start + n) % n;
+    let minD2 = Infinity;
+    for (let k = 0; k < span; k++) {
+      const a = track.points[(deck.start + k) % n];
+      const b = track.points[(deck.start + k + 1) % n];
+      const d2 = distToSegment2(car.x, car.y, a.x, a.y, b.x, b.y);
+      if (d2 < minD2) minD2 = d2;
+    }
+    if (minD2 >= halfW * halfW) continue;
+    // Past the run's ends (beyond the butt caps)?
+    const p0 = track.points[deck.start];
+    const p1 = track.points[(deck.start + 1) % n];
+    const q0 = track.points[deck.end];
+    const q1 = track.points[(deck.end - 1 + n) % n];
+    const pastStart = (car.x - p0.x) * (p1.x - p0.x) + (car.y - p0.y) * (p1.y - p0.y) < 0;
+    const pastEnd = (car.x - q0.x) * (q0.x - q1.x) + (car.y - q0.y) * (q0.y - q1.y) > 0;
+    if (!pastStart && !pastEnd) return true;
   }
   if (track.tunnel && inRange(car.sample, track.tunnel.start, track.tunnel.end)) return true;
   return false;
+}
+
+/** Squared distance from (px, py) to the segment (x1, y1)–(x2, y2). */
+function distToSegment2(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const cx = x1 + t * dx;
+  const cy = y1 + t * dy;
+  const ex = px - cx;
+  const ey = py - cy;
+  return ex * ex + ey * ey;
 }
 
 /** Scatter the theme's decorations off the road, clear of the HUD panels. */
